@@ -111,3 +111,9 @@ Salin URL `https://xxxx.trycloudflare.com` ke `PUBLIC_BASE_URL` di `.env`, lalu 
 3. Reboot HP Android tanpa membuka Termux secara manual:
    - Tunggu ~30 detik setelah HP menyala.
    - Kirim `.ping` dan `.sys` ke Saved Messages dari HP/PC lain → bot merespons normal dan siap berjalan 24/7.
+
+## Perintah Tambahan (`.sys`, `.speedtest`, `.logs`, `.restart`)
+- `.sys` — Menampilkan uptime, versi Python/arsitektur, CPU & load average, storage tergabung, RAM + Bot RSS, baterai (+ suhu bila Termux:API ada), dan status layanan (`tugas`, `aria2`, `FileServer`).
+- `.speedtest` — Mengukur latensi, download (10 MB), dan upload (2 MB) via Cloudflare Speedtest tanpa dependensi tambahan.
+- `.logs [jumlah]` — Membaca hingga 50 baris terakhir dari `DATA_DIR/userbot.log` (default 20 baris).
+- `.restart` — Menutup koneksi secara bersih lalu memulai ulang proses bot.

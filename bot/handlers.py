@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import platform
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -18,17 +19,21 @@ from .media import prepare_upload_paths
 from .mirror import Aria2Client, download_via_aria2
 from .progress import ProgressReporter, ProgressSnapshot
 from .queue import TaskQueue, TaskRecord
+from .speedtest import run_speedtest
 from .storage import (
     check_min_free_space,
     delete_download,
     format_bytes,
     format_duration,
     get_battery_info,
+    get_cpu_info,
     get_entry_size,
     get_ram_info,
     get_storage_info,
     list_downloads,
+    read_log_tail,
     resolve_safe_download_path,
+    same_filesystem,
 )
 from .uploader import upload_files
 from .ytdl import DEFAULT_MAX_RESOLUTION, YtdlError, download_media, parse_resolution
@@ -59,6 +64,8 @@ class AppContext:
     queue: TaskQueue | None = None
     mirror: Aria2Client | None = None
     fileserver: FileServer | None = None
+    stop_event: asyncio.Event | None = None
+    restart_requested: bool = False
 
 
 def parse_command(text: str | None, prefix: str) -> tuple[str, str] | None:
@@ -101,7 +108,10 @@ def build_help_text(prefix: str) -> str:
         "**Daftar Perintah Userbot Mirror**\n\n"
         f"`{p}help` — Tampilkan daftar perintah ini\n"
         f"`{p}ping` — Cek status bot dan latensi edit pesan\n"
-        f"`{p}sys` — Info uptime, storage internal & SD, RAM, dan baterai\n\n"
+        f"`{p}sys` — Info sistem, storage, CPU, RAM, baterai, dan layanan\n"
+        f"`{p}speedtest` — Uji ping, download, dan upload koneksi internet\n"
+        f"`{p}logs [baris]` — Lihat baris terakhir log bot (default 20)\n"
+        f"`{p}restart` — Mulai ulang proses userbot secara bersih\n\n"
         "**YouTube & Media**\n"
         f"`{p}yt <url> [resolusi]` — Download video (default maks 720p)\n"
         f"  Contoh: `{p}yt https://youtu.be/xxxx 480`\n"
@@ -127,37 +137,44 @@ async def handle_ping(event: Any) -> None:
 
 
 async def handle_sys(event: Any, ctx: AppContext) -> None:
-    """Tampilkan ringkasan sistem: uptime, storage internal/SD, RAM, dan baterai."""
+    """Tampilkan ringkasan sistem lengkap dengan storage tergabung."""
     uptime_s = time.monotonic() - ctx.started_at
     internal_info = get_storage_info(ctx.config.data_dir)
     download_info = get_storage_info(ctx.config.download_dir)
     ram = get_ram_info()
+    cores, load_avg = get_cpu_info()
     battery = await get_battery_info()
 
     lines = [
         "**Status Sistem**",
         f"• Uptime: `{format_duration(uptime_s)}`",
+        f"• Runtime: `Python {platform.python_version()} ({platform.machine() or 'unknown'})`",
     ]
 
-    if internal_info is not None:
+    if load_avg is not None:
         lines.append(
-            "• Storage Internal "
-            f"(`{internal_info.path}`): sisa `{format_bytes(internal_info.free)}` "
-            f"/ `{format_bytes(internal_info.total)}`"
+            f"• CPU: `{cores} core` | Load: `{load_avg[0]:.2f}, {load_avg[1]:.2f}, {load_avg[2]:.2f}`"
         )
     else:
-        lines.append(f"• Storage Internal (`{ctx.config.data_dir}`): tidak terbaca")
+        lines.append(f"• CPU: `{cores} core`")
 
-    if download_info is not None:
-        same_fs = internal_info is not None and download_info.path == internal_info.path
-        label = "Storage Download" if same_fs else "Storage Download/SD"
+    if same_filesystem(internal_info, download_info) and internal_info is not None:
         lines.append(
-            f"• {label} (`{ctx.config.download_dir}`): "
-            f"sisa `{format_bytes(download_info.free)}` "
-            f"/ `{format_bytes(download_info.total)}`"
+            f"• Storage: sisa `{format_bytes(internal_info.free)}` / `{format_bytes(internal_info.total)}` "
+            f"(terpakai `{format_bytes(internal_info.used)}`)"
         )
     else:
-        lines.append(f"• Storage Download (`{ctx.config.download_dir}`): tidak tersedia")
+        int_str = (
+            f"sisa `{format_bytes(internal_info.free)}` / `{format_bytes(internal_info.total)}`"
+            if internal_info is not None
+            else "tidak terbaca"
+        )
+        dl_str = (
+            f"sisa `{format_bytes(download_info.free)}` / `{format_bytes(download_info.total)}`"
+            if download_info is not None
+            else "tidak tersedia"
+        )
+        lines.append(f"• Storage: Internal {int_str} | Download/SD {dl_str}")
 
     if ram.total_bytes is not None and ram.available_bytes is not None:
         used_ram = max(0, ram.total_bytes - ram.available_bytes)
@@ -176,6 +193,16 @@ async def handle_sys(event: Any, ctx: AppContext) -> None:
         lines.append(f"• Baterai: `{battery}`")
     else:
         lines.append("• Baterai: `Termux:API tidak tersedia`")
+
+    active_tasks = ctx.queue.get_active_tasks() if ctx.queue is not None else []
+    queued_count = sum(1 for t in active_tasks if t.status == "antri")
+    running_count = len(active_tasks) - queued_count
+    aria_state = "aktif" if (ctx.mirror is not None and await ctx.mirror.is_alive()) else "standby"
+    fs_state = f"aktif (:{ctx.config.http_port})" if ctx.fileserver is not None else "nonaktif"
+    lines.append(
+        f"• Layanan: Tugas `{running_count}` jalan / `{queued_count}` antri | "
+        f"aria2: `{aria_state}` | FileServer: `{fs_state}`"
+    )
 
     await safe_edit(event, "\n".join(lines))
 
@@ -580,6 +607,48 @@ async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
     await safe_edit(event, f"Tugas `{task.id}` (`link`) masuk antrian...")
 
 
+async def handle_speedtest(event: Any) -> None:
+    """Jalankan uji kecepatan internet via aiohttp (Cloudflare Speedtest)."""
+
+    async def _stage(msg: str) -> None:
+        await safe_edit(event, f"**Speedtest**\n{msg}")
+
+    try:
+        res = await run_speedtest(on_stage=_stage)
+    except Exception as exc:
+        await safe_edit(event, f"Speedtest gagal: `{exc}`")
+        return
+
+    text = (
+        "**Hasil Speedtest** (Cloudflare)\n"
+        f"• Ping: `{res.ping_ms:.1f} ms`\n"
+        f"• Download: `{res.download_mbps:.2f} Mbps` (`{format_bytes(res.download_bytes)}`)\n"
+        f"• Upload: `{res.upload_mbps:.2f} Mbps` (`{format_bytes(res.upload_bytes)}`)"
+    )
+    await safe_edit(event, text)
+
+
+async def handle_logs(event: Any, args: str, ctx: AppContext) -> None:
+    """Tampilkan N baris terakhir dari file log bot."""
+    count = 20
+    if args.strip():
+        token = args.strip().split()[0]
+        if not token.isdigit():
+            await safe_edit(event, f"Pemakaian: `{ctx.config.cmd_prefix}logs [jumlah_baris]`")
+            return
+        count = int(token)
+    tail = read_log_tail(ctx.config.data_dir, lines=count)
+    await safe_edit(event, f"**Log Terakhir ({min(50, max(1, count))} baris)**\n```\n{tail}\n```")
+
+
+async def handle_restart(event: Any, ctx: AppContext) -> None:
+    """Minta bot menutup koneksi dengan bersih lalu restart proses."""
+    await safe_edit(event, "Merestart userbot...")
+    ctx.restart_requested = True
+    if ctx.stop_event is not None:
+        ctx.stop_event.set()
+
+
 async def dispatch_message(event: Any, ctx: AppContext) -> bool:
     """Proses pesan masuk/keluar jika berasal dari owner dan cocok dengan prefix."""
     sender_id = getattr(event, "sender_id", None)
@@ -600,6 +669,15 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         return True
     if cmd == "sys":
         await handle_sys(event, ctx)
+        return True
+    if cmd == "speedtest":
+        await handle_speedtest(event)
+        return True
+    if cmd == "logs":
+        await handle_logs(event, args, ctx)
+        return True
+    if cmd == "restart":
+        await handle_restart(event, ctx)
         return True
     if cmd == "yt":
         await handle_yt(event, args, ctx, audio_only=False)

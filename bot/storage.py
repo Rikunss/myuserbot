@@ -260,8 +260,64 @@ async def get_battery_info(timeout: float = 3.0) -> str | None:
         return None
     percentage = data.get("percentage")
     status = data.get("status")
+    temperature = data.get("temperature")
     if percentage is None:
         return None
+    details: list[str] = []
     if status:
-        return f"{percentage}% ({status})"
+        details.append(str(status))
+    if isinstance(temperature, (int, float)):
+        details.append(f"{temperature:.1f}°C")
+    if details:
+        return f"{percentage}% ({', '.join(details)})"
     return f"{percentage}%"
+
+
+def same_filesystem(info_a: StorageInfo | None, info_b: StorageInfo | None) -> bool:
+    """Cek apakah dua StorageInfo berada di partisi/mount point yang sama."""
+    if info_a is None or info_b is None:
+        return False
+    try:
+        return os.stat(info_a.path).st_dev == os.stat(info_b.path).st_dev
+    except OSError:
+        return info_a.total == info_b.total and info_a.free == info_b.free
+
+
+def get_cpu_info() -> tuple[int, tuple[float, float, float] | None]:
+    """Ambil jumlah core CPU dan load average (1m, 5m, 15m) jika tersedia."""
+    cores = os.cpu_count() or 1
+    load_avg: tuple[float, float, float] | None = None
+    getloadavg = getattr(os, "getloadavg", None)
+    if getloadavg is not None:
+        try:
+            load_avg = getloadavg()
+        except OSError:
+            load_avg = None
+    if load_avg is None:
+        loadavg_file = Path("/proc/loadavg")
+        if loadavg_file.is_file():
+            try:
+                parts = loadavg_file.read_text(encoding="utf-8").split()
+                if len(parts) >= 3:
+                    load_avg = (float(parts[0]), float(parts[1]), float(parts[2]))
+            except (OSError, ValueError):
+                pass
+    return cores, load_avg
+
+
+def read_log_tail(data_dir: Path, lines: int = 20, max_chars: int = 3500) -> str:
+    """Baca baris terakhir dari DATA_DIR/userbot.log dengan batas aman panjang pesan."""
+    log_path = data_dir / "userbot.log"
+    if not log_path.is_file():
+        return "File log belum tersedia."
+    count = max(1, min(50, lines))
+    try:
+        all_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return f"Gagal membaca log: {exc}"
+    if not all_lines:
+        return "Log masih kosong."
+    tail = "\n".join(all_lines[-count:])
+    if len(tail) > max_chars:
+        tail = "...\n" + tail[-max_chars:]
+    return tail

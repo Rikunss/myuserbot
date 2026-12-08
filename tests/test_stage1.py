@@ -127,7 +127,9 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await dispatch_message(sys_evt, ctx))
             self.assertEqual(len(sys_evt.edits), 1)
             self.assertIn("Status Sistem", sys_evt.edits[0])
-            self.assertIn("Storage Internal", sys_evt.edits[0])
+            self.assertIn("Storage:", sys_evt.edits[0])
+            self.assertIn("CPU:", sys_evt.edits[0])
+            self.assertIn("Layanan:", sys_evt.edits[0])
 
 
 if __name__ == "__main__":

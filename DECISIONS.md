@@ -54,3 +54,11 @@ Dokumen ini mencatat keputusan implementasi yang tidak dirinci secara eksplisit 
 
 
 
+
+## Tambahan Operasional (`.sys`, `.speedtest`, `.logs`, `.restart`)
+20. **Penyajian storage gabungan di `.sys`**:
+    Jika `DATA_DIR` dan `DOWNLOAD_DIR` berada pada perangkat/partisi yang sama (`st_dev` sama), `.sys` menampilkan satu baris `Storage` ringkas; jika berbeda (mis. internal + microSD), keduanya ditampilkan dalam satu baris `Storage: Internal ... | Download/SD ...`, ditambah info CPU core/load, runtime Python, suhu baterai (jika ada), dan status layanan (`queue`, `aria2`, `FileServer`).
+21. **`.speedtest` via `aiohttp` ke Cloudflare Speedtest**:
+    Menggunakan `aiohttp` yang sudah ada (tanpa library tambahan/compile) ke endpoint publik `speed.cloudflare.com` (3x ping, 10 MB download, 2 MB upload) agar ringan di RAM dan hemat kuota.
+22. **`.restart` memakai `os.execv` setelah shutdown bersih**:
+    Setelah seluruh koneksi (`Telethon`, `TaskQueue`, `FileServer`, `aria2`) ditutup bersih, proses di-replace dengan `os.execv` sehingga berfungsi baik saat dijalankan manual maupun di bawah `runit`.

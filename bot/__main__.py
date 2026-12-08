@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import sys
 import time
@@ -88,6 +89,7 @@ async def run_bot() -> int:
     owner_id = resolve_owner_id(config.owner_id, me.id)
     logger.info("Userbot aktif. Owner ID=%d, prefix='%s'", owner_id, config.cmd_prefix)
 
+    stop_event = asyncio.Event()
     ctx = AppContext(
         config=config,
         owner_id=owner_id,
@@ -96,6 +98,7 @@ async def run_bot() -> int:
         queue=queue,
         mirror=mirror_client,
         fileserver=fileserver,
+        stop_event=stop_event,
     )
 
     @client.on(events.NewMessage())
@@ -105,7 +108,6 @@ async def run_bot() -> int:
         except Exception:
             logger.exception("Error tidak terduga saat memproses pesan.")
 
-    stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig_name in ("SIGINT", "SIGTERM"):
         sig = getattr(signal, sig_name, None)
@@ -134,6 +136,10 @@ async def run_bot() -> int:
         if client.is_connected():
             await client.disconnect()
         logger.info("Userbot berhenti.")
+
+    if ctx.restart_requested:
+        logger.info("Menjalankan ulang proses userbot...")
+        os.execv(sys.executable, [sys.executable, "-m", "bot"])
     return 0
 
 
