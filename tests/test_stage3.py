@@ -1,0 +1,193 @@
+"""Pengujian unit untuk Tahap 3: Mirror aria2, storage checks, .ls, .del, dan split file."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from bot.config import Config
+from bot.handlers import AppContext, dispatch_message
+from bot.media import prepare_upload_paths, split_file
+from bot.mirror import Aria2Client, download_via_aria2
+from bot.queue import TaskQueue
+from bot.storage import check_min_free_space, delete_download, list_downloads, resolve_safe_download_path
+
+
+class FakeEvent:
+    def __init__(self, sender_id: int, raw_text: str, chat_id: int = 100, msg_id: int = 1, reply=None) -> None:
+        self.sender_id = sender_id
+        self.raw_text = raw_text
+        self.chat_id = chat_id
+        self.id = msg_id
+        self.edits: list[str] = []
+        self._reply = reply
+
+    async def edit(self, text: str) -> None:
+        self.edits.append(text)
+
+    async def get_reply_message(self):
+        return self._reply
+
+
+class FakeClient:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    async def send_file(self, chat_id: int, **kwargs):
+        self.sent.append({"chat_id": chat_id, **kwargs})
+        return True
+
+
+class Stage3Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_split_file_reassembly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "big.bin"
+            # 2.5 MB file, split pada limit 1 MB -> 3 bagian
+            payload = (b"A" * 1024 * 1024) + (b"B" * 1024 * 1024) + (b"C" * 512 * 1024)
+            src.write_bytes(payload)
+
+            parts = await split_file(src, upload_limit_mb=1, output_dir=tmp_path / "parts")
+            self.assertEqual(len(parts), 3)
+            self.assertEqual([p.name for p in parts], ["big.bin.part001", "big.bin.part002", "big.bin.part003"])
+            reassembled = b"".join(p.read_bytes() for p in parts)
+            self.assertEqual(reassembled, payload)
+
+    def test_storage_ls_del_and_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dl_dir = tmp_path / "dl"
+            dl_dir.mkdir()
+            outside = tmp_path / "secret.txt"
+            outside.write_text("jangan hapus", encoding="utf-8")
+
+            f1 = dl_dir / "ubuntu.iso"
+            f1.write_bytes(b"123456")
+            sub = dl_dir / "folder"
+            sub.mkdir()
+            (sub / "a.bin").write_bytes(b"abcd")
+
+            entries, _ = list_downloads(dl_dir)
+            self.assertEqual(len(entries), 2)
+
+            # Path traversal harus ditolak
+            self.assertIsNone(resolve_safe_download_path(dl_dir, "../secret.txt"))
+            ok_bad, _ = delete_download(dl_dir, "../secret.txt")
+            self.assertFalse(ok_bad)
+            self.assertTrue(outside.exists())
+
+            ok_one, _ = delete_download(dl_dir, "ubuntu.iso")
+            self.assertTrue(ok_one)
+            self.assertFalse(f1.exists())
+
+            ok_all, _ = delete_download(dl_dir, "all")
+            self.assertTrue(ok_all)
+            entries_after, _ = list_downloads(dl_dir)
+            self.assertEqual(entries_after, [])
+
+    async def test_min_free_space_rejects_mirror_when_insufficient(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = Config.load(
+                environ={
+                    "API_ID": "123",
+                    "API_HASH": "hash",
+                    "DATA_DIR": str(tmp_path / "data"),
+                    "DOWNLOAD_DIR": str(tmp_path / "dl"),
+                    "MIN_FREE_GB": "999999",  # Sengaja lebih besar dari kapasitas disk
+                }
+            )
+            queue = TaskQueue(cfg.db_path, cfg.temp_dir)
+            await queue.start()
+            mirror = Aria2Client(port=6800, secret="sec", download_dir=cfg.download_dir)
+            ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic(), queue=queue, mirror=mirror)
+            try:
+                evt = FakeEvent(sender_id=42, raw_text=".mirror https://example.com/file.zip")
+                await dispatch_message(evt, ctx)
+                self.assertTrue(any("Download ditolak" in e for e in evt.edits))
+                self.assertEqual(queue.get_active_tasks(), [])
+            finally:
+                await queue.stop()
+
+    async def test_aria2_magnet_followed_by_and_ls_del_handlers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dl_dir = tmp_path / "dl"
+            dl_dir.mkdir()
+            final_file = dl_dir / "distro.iso"
+            final_file.write_bytes(b"X" * (2 * 1024 * 1024 + 100))
+
+            mirror = Aria2Client(port=6800, secret="sec", download_dir=dl_dir)
+            mirror.ensure_daemon = AsyncMock(return_value=True)
+            mirror.add_uri = AsyncMock(return_value="gid_meta")
+            mirror.force_remove = AsyncMock()
+            mirror.rpc_call = AsyncMock(return_value="OK")
+            mirror.tell_status = AsyncMock(
+                side_effect=[
+                    {
+                        "gid": "gid_meta",
+                        "status": "complete",
+                        "followedBy": ["gid_data"],
+                        "totalLength": "0",
+                        "completedLength": "0",
+                        "downloadSpeed": "0",
+                        "files": [{"path": "[METADATA]distro"}],
+                    },
+                    {
+                        "gid": "gid_data",
+                        "status": "complete",
+                        "totalLength": str(final_file.stat().st_size),
+                        "completedLength": str(final_file.stat().st_size),
+                        "downloadSpeed": "1024",
+                        "files": [{"path": str(final_file)}],
+                    },
+                ]
+            )
+
+            out = await download_via_aria2(
+                mirror,
+                uri="magnet:?xt=urn:btih:123",
+                download_dir=dl_dir,
+                poll_interval=0.01,
+            )
+            self.assertEqual(out, final_file)
+
+            # Uji prepare_upload_paths membagi file > UPLOAD_LIMIT_MB
+            cfg = Config.load(
+                environ={
+                    "API_ID": "123",
+                    "API_HASH": "hash",
+                    "DATA_DIR": str(tmp_path / "data"),
+                    "DOWNLOAD_DIR": str(dl_dir),
+                    "UPLOAD_LIMIT_MB": "1",
+                    "MIN_FREE_GB": "0",
+                }
+            )
+            queue = TaskQueue(cfg.db_path, cfg.temp_dir)
+            await queue.start()
+            client = FakeClient()
+            ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic(), client=client, queue=queue, mirror=mirror)
+            try:
+                ls_evt = FakeEvent(sender_id=42, raw_text=".ls")
+                await dispatch_message(ls_evt, ctx)
+                self.assertIn("distro.iso", ls_evt.edits[-1])
+
+                del_evt = FakeEvent(sender_id=42, raw_text=".del distro.iso")
+                await dispatch_message(del_evt, ctx)
+                self.assertIn("Terhapus", del_evt.edits[-1])
+                self.assertFalse(final_file.exists())
+            finally:
+                await queue.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

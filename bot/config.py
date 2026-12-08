@@ -1,0 +1,307 @@
+"""Konfigurasi aplikasi, validasi .env, proteksi non-root, dan setup logging."""
+
+from __future__ import annotations
+
+import logging
+import os
+import secrets
+from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Mapping
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - fallback untuk test environment minimal
+    load_dotenv = None
+
+VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUP_COUNT = 3
+
+
+class ConfigError(ValueError):
+    """Error validasi konfigurasi."""
+
+
+def ensure_not_root() -> None:
+    """Tolak eksekusi jika berjalan sebagai root (uid 0)."""
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None and geteuid() == 0:
+        raise ConfigError("Bot tidak boleh dijalankan sebagai root.")
+
+
+def _parse_bool(raw: str | None, default: bool, name: str) -> bool:
+    if raw is None or raw.strip() == "":
+        return default
+    val = raw.strip().lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"{name} harus bernilai boolean (true/false).")
+
+
+def _parse_int(
+    raw: str | None,
+    default: int | None,
+    name: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    if raw is None or raw.strip() == "":
+        if default is None:
+            raise ConfigError(f"{name} wajib diisi.")
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"{name} harus berupa angka bulat.") from exc
+    if min_value is not None and val < min_value:
+        raise ConfigError(f"{name} minimal {min_value}.")
+    if max_value is not None and val > max_value:
+        raise ConfigError(f"{name} maksimal {max_value}.")
+    return val
+
+
+def _parse_float(
+    raw: str | None,
+    default: float,
+    name: str,
+    *,
+    min_value: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"{name} harus berupa angka.") from exc
+    if strictly_positive and val <= 0:
+        raise ConfigError(f"{name} harus lebih dari 0.")
+    if min_value is not None and val < min_value:
+        raise ConfigError(f"{name} minimal {min_value}.")
+    return val
+
+
+def _parse_env_file_fallback(env_path: Path) -> None:
+    """Parser .env sederhana jika python-dotenv tidak terpasang."""
+    if not env_path.is_file():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+@dataclass(frozen=True)
+class Config:
+    """Konfigurasi tervalidasi untuk userbot."""
+
+    api_id: int
+    api_hash: str
+    owner_id: int | None
+    cmd_prefix: str
+    download_dir: Path
+    data_dir: Path
+    max_concurrent: int
+    upload_limit_mb: int
+    auto_delete: bool
+    min_free_gb: float
+    http_port: int
+    public_base_url: str
+    link_ttl_hours: float
+    log_level: str
+    aria2_rpc_port: int
+    aria2_rpc_secret: str
+
+    @property
+    def temp_dir(self) -> Path:
+        """Direktori sementara di penyimpanan internal."""
+        return self.data_dir / "tmp"
+
+    @property
+    def session_path(self) -> Path:
+        """Path dasar file session Telethon di DATA_DIR."""
+        return self.data_dir / "userbot"
+
+    @property
+    def db_path(self) -> Path:
+        """Path database SQLite tugas dan token link di DATA_DIR."""
+        return self.data_dir / "state.db"
+
+    @classmethod
+    def load(
+        cls,
+        env_path: Path | str | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> "Config":
+        """Muat konfigurasi dari .env (opsional) dan environment variables."""
+        if env_path is not None:
+            path = Path(env_path)
+            if load_dotenv is not None:
+                load_dotenv(dotenv_path=path, override=False)
+            else:
+                _parse_env_file_fallback(path)
+        elif environ is None:
+            default_env = Path(".env")
+            if load_dotenv is not None:
+                load_dotenv(dotenv_path=default_env, override=False)
+            else:
+                _parse_env_file_fallback(default_env)
+
+        env = os.environ if environ is None else environ
+
+        api_id = _parse_int(env.get("API_ID"), None, "API_ID", min_value=1)
+        api_hash = (env.get("API_HASH") or "").strip()
+        if not api_hash:
+            raise ConfigError("API_HASH wajib diisi.")
+
+        owner_raw = (env.get("OWNER_ID") or "").strip()
+        owner_id = _parse_int(owner_raw, None, "OWNER_ID", min_value=1) if owner_raw else None
+
+        cmd_prefix = env.get("CMD_PREFIX")
+        if cmd_prefix is None or cmd_prefix.strip() == "":
+            cmd_prefix = "."
+        else:
+            cmd_prefix = cmd_prefix.strip()
+
+        download_raw = (env.get("DOWNLOAD_DIR") or "").strip() or "~/storage/external-1/dl"
+        data_raw = (env.get("DATA_DIR") or "").strip() or "~/.userbot"
+
+        download_dir = Path(download_raw).expanduser()
+        data_dir = Path(data_raw).expanduser()
+
+        max_concurrent = _parse_int(env.get("MAX_CONCURRENT"), 2, "MAX_CONCURRENT", min_value=1)
+        upload_limit_mb = _parse_int(
+            env.get("UPLOAD_LIMIT_MB"), 2000, "UPLOAD_LIMIT_MB", min_value=1
+        )
+        auto_delete = _parse_bool(env.get("AUTO_DELETE"), True, "AUTO_DELETE")
+        min_free_gb = _parse_float(env.get("MIN_FREE_GB"), 2.0, "MIN_FREE_GB", min_value=0.0)
+        http_port = _parse_int(
+            env.get("HTTP_PORT"), 8080, "HTTP_PORT", min_value=1, max_value=65535
+        )
+        public_base_url = (env.get("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+        link_ttl_hours = _parse_float(
+            env.get("LINK_TTL_HOURS"), 24.0, "LINK_TTL_HOURS", strictly_positive=True
+        )
+
+        log_level = ((env.get("LOG_LEVEL") or "").strip() or "INFO").upper()
+        if log_level not in VALID_LOG_LEVELS:
+            raise ConfigError(
+                f"LOG_LEVEL tidak valid: {log_level}. Pilih salah satu dari {sorted(VALID_LOG_LEVELS)}."
+            )
+
+        aria2_rpc_port = _parse_int(
+            env.get("ARIA2_RPC_PORT"), 6800, "ARIA2_RPC_PORT", min_value=1, max_value=65535
+        )
+        aria2_rpc_secret = (env.get("ARIA2_RPC_SECRET") or "").strip()
+
+        return cls(
+            api_id=api_id,
+            api_hash=api_hash,
+            owner_id=owner_id,
+            cmd_prefix=cmd_prefix,
+            download_dir=download_dir,
+            data_dir=data_dir,
+            max_concurrent=max_concurrent,
+            upload_limit_mb=upload_limit_mb,
+            auto_delete=auto_delete,
+            min_free_gb=min_free_gb,
+            http_port=http_port,
+            public_base_url=public_base_url,
+            link_ttl_hours=link_ttl_hours,
+            log_level=log_level,
+            aria2_rpc_port=aria2_rpc_port,
+            aria2_rpc_secret=aria2_rpc_secret,
+        )
+
+
+def resolve_aria2_secret(config: Config) -> str:
+    """Ambil secret aria2 dari config atau buat sekali di DATA_DIR/aria2.secret."""
+    if config.aria2_rpc_secret:
+        return config.aria2_rpc_secret
+    config.data_dir.mkdir(parents=True, exist_ok=True)
+    secret_file = config.data_dir / "aria2.secret"
+    if secret_file.is_file():
+        existing = secret_file.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    generated = secrets.token_hex(24)
+    secret_file.write_text(generated, encoding="utf-8")
+    try:
+        os.chmod(secret_file, 0o600)
+    except OSError:
+        pass
+    return generated
+
+
+class _SecretRedactingFilter(logging.Filter):
+    """Filter log untuk mencegah kredensial/secret tertulis ke file log."""
+
+    def __init__(self, secrets_to_redact: list[str]) -> None:
+        super().__init__()
+        self._secrets = [s for s in secrets_to_redact if s and len(s) >= 6]
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self._secrets:
+            return True
+        msg = record.getMessage()
+        redacted = msg
+        for secret in self._secrets:
+            if secret in redacted:
+                redacted = redacted.replace(secret, "[REDACTED]")
+        if redacted != msg:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+def setup_logging(
+    data_dir: Path,
+    level: str = "INFO",
+    secrets_to_redact: list[str] | None = None,
+) -> logging.Logger:
+    """Siapkan rotating file logger (5 MB x 3) di DATA_DIR dan console handler."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    log_path = data_dir / "userbot.log"
+
+    root_logger = logging.getLogger("userbot")
+    root_logger.setLevel(getattr(logging, level.upper(), logging.INFO))
+    root_logger.handlers.clear()
+    root_logger.propagate = False
+
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    redactor = _SecretRedactingFilter(secrets_to_redact or [])
+
+    file_handler = RotatingFileHandler(
+        log_path,
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    file_handler.addFilter(redactor)
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    stream_handler.addFilter(redactor)
+
+    root_logger.addHandler(file_handler)
+    root_logger.addHandler(stream_handler)
+
+    # Kurangi noise dari library pihak ketiga
+    logging.getLogger("telethon").setLevel(logging.WARNING)
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+    return root_logger
