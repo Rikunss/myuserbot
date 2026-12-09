@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -18,7 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from bot.config import Config
 from bot.handlers import AppContext, dispatch_message
-from bot.magnet_menu import MagnetSelection, handle_magnet_button, send_magnet_menu
+from bot.magnet_menu import MagnetSelection, handle_magnet_button, handle_magnet_query
 from bot.media import prepare_upload_paths, split_file
 from bot.mirror import Aria2Client, TorrentFile, download_via_aria2
 from bot.queue import TaskQueue
@@ -267,14 +268,18 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
             paused = {"status": "paused", "files": files}
             mirror.tell_status = AsyncMock(side_effect=[metadata, paused, {"status": "complete"}])
             client = FakeClient()
+            chat = object()
+            inline_menu = SimpleNamespace(click=AsyncMock())
+            client.inline_query = AsyncMock(return_value=[inline_menu])
             ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic(), client=client,
-                             queue=queue, mirror=mirror)
+                             queue=queue, mirror=mirror, magnet_menu_username="mirror_test_bot")
             magnet = FakeEvent(42, ".mirror magnet:?xt=urn:btih:" + "0" * 40)
+            magnet.get_input_chat = AsyncMock(return_value=chat)
             listed = asyncio.Event()
 
             async def _notify(text: str) -> None:
                 magnet.edits.append(text)
-                if "Halaman 1/2" in text:
+                if "lewat tombol" in text or "Halaman 1/2" in text:
                     listed.set()
 
             async def _rpc(method: str, _params: list) -> str:
@@ -295,8 +300,9 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(task.status, "pilih")
                     self.assertEqual(mirror.add_uri.await_args.kwargs, {"pause_metadata": True})
                     self.assertEqual(len(task.tracked_paths), 1)
-                    self.assertIn("file-01.bin", magnet.edits[-1])
-                    self.assertNotIn("file-11.bin", magnet.edits[-1])
+                    self.assertIn("lewat tombol", magnet.edits[-1])
+                    client.inline_query.assert_awaited_once_with("mirror_test_bot", f"magnet:{task.id}", entity=chat)
+                    inline_menu.click.assert_awaited_once_with(entity=chat, reply_to=magnet.id)
                     mirror.rpc_call.assert_not_awaited()
                     self.assertEqual(client.sent, [])
 
@@ -324,6 +330,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ctx.magnet_selections, {})
 
                 listed.clear()
+                client.inline_query.return_value = []
                 mirror.tell_status.side_effect = [metadata, paused, paused]
                 mirror.rpc_call.reset_mock()
                 mirror.force_remove.reset_mock()
@@ -331,6 +338,10 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                     await dispatch_message(magnet, ctx)
                     await asyncio.wait_for(listed.wait(), timeout=5)
                     pending, = queue.get_active_tasks()
+                    self.assertIn("file-01.bin", magnet.edits[-1])
+                    self.assertNotIn("file-11.bin", magnet.edits[-1])
+                    self.assertIn(f".select {pending.id}", magnet.edits[-1])
+                    inline_menu.click.assert_awaited_once()
                     await dispatch_message(FakeEvent(42, f".cancel {pending.id}"), ctx)
                     await asyncio.wait_for(queue._queue.join(), timeout=5)
                 self.assertEqual(pending.status, "dibatalkan")
@@ -351,13 +362,19 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
             ]
             files.append(TorrentFile(13, root / "archive" / "B" / "other.bin", 4))
             selection = MagnetSelection(files, root, asyncio.get_running_loop().create_future(), asyncio.Event())
-            ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic(),
+            ctx = AppContext(config=cfg, owner_id=42, self_id=43, started_at=time.monotonic(),
                              magnet_selections={"abc123": selection})
-            bot = SimpleNamespace(send_message=AsyncMock())
+            result = object()
+            query = SimpleNamespace(
+                sender_id=43,
+                pattern_match=re.match(r"magnet:(\w+)", "magnet:abc123"),
+                builder=SimpleNamespace(article=Mock(return_value=result)),
+                answer=AsyncMock(),
+            )
             telethon = SimpleNamespace(Button=SimpleNamespace(inline=lambda label, data: (label, data)))
 
             async def _press(button, sender_id=42):
-                event = SimpleNamespace(sender_id=sender_id, chat_id=sender_id, data=button[1].encode(),
+                event = SimpleNamespace(sender_id=sender_id, chat_id=-1001234567890, data=button[1].encode(),
                                         answer=AsyncMock(), edit=AsyncMock())
                 await handle_magnet_button(event, ctx)
                 return event
@@ -366,11 +383,15 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                 return next(button for row in rows for button in row if button[0].startswith(label))
 
             with patch.dict(sys.modules, {"telethon": telethon}):
-                await send_magnet_menu(bot, 42, "abc123", selection)
-                owner, root_text = bot.send_message.await_args.args
-                self.assertEqual(owner, 42)
-                self.assertNotIn("file-01.bin", root_text)
-                folders = bot.send_message.await_args.kwargs["buttons"]
+                unauthorized = SimpleNamespace(sender_id=7, pattern_match=query.pattern_match, answer=AsyncMock())
+                await handle_magnet_query(unauthorized, ctx)
+                unauthorized.answer.assert_awaited_once_with([], cache_time=0, private=True)
+
+                await handle_magnet_query(query, ctx)
+                query.answer.assert_awaited_once_with([result], cache_time=0, private=True)
+                article = query.builder.article.call_args.kwargs
+                self.assertNotIn("file-01.bin", article["text"])
+                folders = article["buttons"]
                 self.assertEqual([row[0][0] for row in folders], ["📁 A", "📁 B"])
 
                 outsider = await _press(folders[0][0], sender_id=7)
@@ -398,6 +419,9 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
 
                 await _press(_button(parent.edit.await_args.kwargs["buttons"], "Unduh pilihan (1)"))
                 self.assertEqual(selection.choice.result(), {1})
+                query.answer.reset_mock()
+                await handle_magnet_query(query, ctx)
+                query.answer.assert_awaited_once_with([], cache_time=0, private=True)
 
 
 if __name__ == "__main__":

@@ -472,17 +472,15 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
                 view = get_magnet_page(selection, 0, 1)
                 message = format_magnet_page(task.id, selection, view, prefix=prefix)
                 username = ctx.magnet_menu_username
-                if ctx.magnet_menu_bot is not None and username:
+                if ctx.client is not None and username:
                     try:
                         await asyncio.wait_for(
-                            send_magnet_menu(ctx.magnet_menu_bot, ctx.owner_id, task.id, selection), timeout=10
+                            send_magnet_menu(ctx.client, username, event, task.id), timeout=10
                         )
                     except Exception as exc:
-                        logger.warning("Gagal mengirim menu magnet (%s).", type(exc).__name__)
-                        message += f"\nBuka @{username} dan tekan Start untuk melihat menu tombol."
+                        logger.warning("Gagal mengirim menu magnet ke chat asal (%s).", type(exc).__name__)
                     else:
-                        message = (f"Daftar folder magnet `{task.id}` tersedia di @{username}.\n"
-                                   f"Daftar teks bisa dibuka dengan `{prefix}files {task.id}`.")
+                        message = f"Pilih file magnet `{task.id}` lewat tombol pada balasan di chat ini."
                 await safe_edit(event, message)
                 indices = await selection.choice
             finally:

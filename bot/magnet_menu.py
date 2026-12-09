@@ -171,17 +171,32 @@ def magnet_buttons(task_id: str, selection: MagnetSelection, view: MagnetPage) -
     return rows
 
 
-async def send_magnet_menu(bot: Any, owner_id: int, task_id: str, selection: MagnetSelection) -> None:
-    view = get_magnet_page(selection, 0, 1)
-    await bot.send_message(
-        owner_id,
-        format_magnet_page(task_id, selection, view),
-        buttons=magnet_buttons(task_id, selection, view),
-    )
+async def send_magnet_menu(client: Any, username: str, command: Any, task_id: str) -> None:
+    chat = await command.get_input_chat()
+    if chat is None:
+        raise ValueError("Chat perintah tidak ditemukan.")
+    results = await client.inline_query(username, f"magnet:{task_id}", entity=chat)
+    if not results:
+        raise ValueError("Bot menu tidak mengembalikan hasil inline.")
+    await results[0].click(entity=chat, reply_to=command.id)
+
+
+async def handle_magnet_query(event: Any, ctx: AppContext) -> None:
+    task_id = event.pattern_match.group(1)
+    selection = ctx.magnet_selections.get(task_id)
+    results = []
+    if event.sender_id == (ctx.self_id or ctx.owner_id) and selection is not None and selection.pending:
+        view = get_magnet_page(selection, 0, 1)
+        results.append(event.builder.article(
+            "File magnet",
+            text=format_magnet_page(task_id, selection, view),
+            buttons=magnet_buttons(task_id, selection, view),
+        ))
+    await event.answer(results, cache_time=0, private=True)
 
 
 async def handle_magnet_button(event: Any, ctx: AppContext) -> None:
-    if event.sender_id != ctx.owner_id or event.chat_id != ctx.owner_id:
+    if event.sender_id != ctx.owner_id:
         await event.answer("Menu ini hanya untuk pemilik userbot.", alert=True)
         return
     try:
@@ -251,6 +266,13 @@ async def start_magnet_menu(ctx: AppContext) -> None:
                 await asyncio.wait_for(bot.disconnect(), timeout=5)
         return
 
+    @bot.on(events.InlineQuery(pattern=r"^magnet:([0-9a-f]+)$"))
+    async def on_query(event: Any) -> None:
+        try:
+            await handle_magnet_query(event, ctx)
+        except Exception as exc:
+            logger.warning("Gagal menyiapkan menu magnet (%s).", type(exc).__name__)
+
     @bot.on(events.CallbackQuery(pattern=rb"^magnet:"))
     async def on_button(event: Any) -> None:
         try:
@@ -265,11 +287,7 @@ async def start_magnet_menu(ctx: AppContext) -> None:
         if event.sender_id != ctx.owner_id or event.chat_id != ctx.owner_id:
             return
         try:
-            selections = [(task_id, item) for task_id, item in ctx.magnet_selections.items() if item.pending]
-            if not selections:
-                await event.respond(f"Kirim `{ctx.config.cmd_prefix}mirror <magnet>` di chat userbot untuk membuka daftar di sini.")
-            for task_id, item in selections:
-                await send_magnet_menu(bot, ctx.owner_id, task_id, item)
+            await event.respond(f"Kirim `{ctx.config.cmd_prefix}mirror <magnet>` di chat tempat kamu ingin memilih file.")
         except Exception as exc:
             logger.warning("Gagal membuka menu magnet (%s).", type(exc).__name__)
 

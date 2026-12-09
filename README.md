@@ -57,11 +57,11 @@ Userbot Telegram pribadi berbasis Python `asyncio` + Telethon yang berjalan 24/7
 
 ## Tombol navigasi magnet
 
-Tombol tampil di chat privat bot pendamping. Untuk mengaktifkannya, buat bot dengan `/newbot` di `@BotFather`, lalu isi `MAGNET_MENU_BOT_TOKEN` di `.env` dengan token yang diberikan.
+Daftar folder dan tombol muncul sebagai balasan di chat tempat `.mirror <magnet_link>` diketik. Jika belum punya bot pendamping, buat lewat `/newbot` di `@BotFather`. Isi `MAGNET_MENU_BOT_TOKEN` di `.env` dengan token bot pendamping.
 
-Mulai ulang proses dari Termux, misalnya `sv restart userbot` jika memakai `termux-services`. Buka chat bot pendamping dari akun pemilik userbot dan tekan **Start**. Setelah kamu menjalankan `.mirror <magnet_link>`, bot pendamping mengirim daftar folder.
+Aktifkan mode inline sekali lewat `/setinline` di `@BotFather`, pilih bot pendamping, lalu kirim teks petunjuk seperti `Pilih file magnet`. Mulai ulang userbot dari Termux, misalnya dengan `sv restart userbot` jika memakai `termux-services`.
 
-Tekan nama folder untuk membuka isinya. Pakai **⬅️** dan **➡️** untuk pindah halaman dan **⬆️ Folder atas** untuk kembali. Ketuk file untuk menandai pilihan, lalu tekan **Unduh pilihan**. Hasil tetap dikirim ke chat tempat `.mirror` dijalankan. Navigasi lewat `.files` tersedia untuk memilih folder dan halaman dari chat userbot.
+Hanya pemilik userbot yang bisa memakai tombol. Tekan nama folder untuk membuka isinya. Pakai **⬅️** dan **➡️** untuk pindah halaman dan **⬆️ Folder atas** untuk kembali. Ketuk file untuk menandai pilihan, lalu tekan **Unduh pilihan**. Di chat yang membatasi pesan inline, daftar teks muncul dengan petunjuk `.files` dan `.select`.
 
 ## Setup Cloudflare Tunnel (untuk Direct Link di Balik CGNAT)
 ### Opsi A: Quick Tunnel (cepat, URL acak tiap restart)
