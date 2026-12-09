@@ -92,8 +92,9 @@ class ExtrasTests(unittest.IsolatedAsyncioTestCase):
             with patch("bot.handlers.run_speedtest", AsyncMock(return_value=mock_res)):
                 self.assertTrue(await dispatch_message(st_evt, ctx))
             self.assertIn("23.4 ms", st_evt.edits[-1])
-            self.assertIn("45.67 Mbps", st_evt.edits[-1])
-            self.assertIn("12.34 Mbps", st_evt.edits[-1])
+            self.assertIn("`45.67 Mbps` (`5.44 MiB/s`)", st_evt.edits[-1])
+            self.assertIn("`12.34 Mbps` (`1.47 MiB/s`)", st_evt.edits[-1])
+            self.assertIn("Data uji unduh/unggah: `9.54 MiB` / `1.91 MiB`", st_evt.edits[-1])
 
             # .logs
             log_evt = FakeEvent(sender_id=42, raw_text=".logs 10")

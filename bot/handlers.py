@@ -965,11 +965,16 @@ async def handle_speedtest(event: Any) -> None:
         await safe_edit(event, f"Speedtest gagal: `{exc}`")
         return
 
+    download_speed = format_bytes(res.download_mbps * 1_000_000 / 8, iec_units=True)
+    upload_speed = format_bytes(res.upload_mbps * 1_000_000 / 8, iec_units=True)
+    download_data = format_bytes(res.download_bytes, iec_units=True)
+    upload_data = format_bytes(res.upload_bytes, iec_units=True)
     text = (
         "**Hasil Speedtest** (Cloudflare)\n"
         f"• Ping: `{res.ping_ms:.1f} ms`\n"
-        f"• Download: `{res.download_mbps:.2f} Mbps` (`{format_bytes(res.download_bytes)}`)\n"
-        f"• Upload: `{res.upload_mbps:.2f} Mbps` (`{format_bytes(res.upload_bytes)}`)"
+        f"• Download: `{res.download_mbps:.2f} Mbps` (`{download_speed}/s`)\n"
+        f"• Upload: `{res.upload_mbps:.2f} Mbps` (`{upload_speed}/s`)\n"
+        f"• Data uji unduh/unggah: `{download_data}` / `{upload_data}`"
     )
     await safe_edit(event, text)
 

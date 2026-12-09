@@ -83,6 +83,8 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(edits), 2)
         formatted = format_progress_message("abc123", snap1)
         self.assertIn("50.0%", formatted)
+        self.assertIn("`1.00 KiB / 2.00 KiB`", formatted)
+        self.assertIn("`512 B/s`", formatted)
         self.assertIn("video.mp4", formatted)
 
     def test_ytdl_helpers(self) -> None:

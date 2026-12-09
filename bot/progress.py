@@ -42,12 +42,10 @@ def format_progress_message(task_id: str, snap: ProgressSnapshot) -> str:
         name = name[:77] + "..."
 
     pct = snap.percent
-    size_part = (
-        f"{format_bytes(snap.downloaded)} / {format_bytes(snap.total)}"
-        if snap.total > 0
-        else f"{format_bytes(snap.downloaded)} / ?"
-    )
-    speed_part = f"{format_bytes(snap.speed)}/s" if snap.speed > 0 else "-"
+    downloaded = format_bytes(snap.downloaded, iec_units=True)
+    total = format_bytes(snap.total, iec_units=True) if snap.total > 0 else "?"
+    size_part = f"{downloaded} / {total}"
+    speed_part = f"{format_bytes(snap.speed, iec_units=True)}/s" if snap.speed > 0 else "-"
     eta_part = format_duration(snap.eta) if snap.eta is not None and snap.eta >= 0 else "-"
 
     return (

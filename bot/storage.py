@@ -30,16 +30,17 @@ class RamInfo:
     process_rss_bytes: int | None
 
 
-def format_bytes(num_bytes: int | float) -> str:
-    """Format ukuran byte ke satuan yang mudah dibaca."""
+def format_bytes(num_bytes: int | float, *, iec_units: bool = False) -> str:
+    """Format ukuran dalam kelipatan 1024, dengan label IEC jika diminta."""
     size = float(max(0, num_bytes))
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024.0 or unit == "TB":
+    units = ("B", "KiB", "MiB", "GiB", "TiB") if iec_units else ("B", "KB", "MB", "GB", "TB")
+    for unit in units:
+        if size < 1024.0 or unit == units[-1]:
             if unit == "B":
                 return f"{int(size)} B"
             return f"{size:.2f} {unit}"
         size /= 1024.0
-    return f"{size:.2f} TB"
+    return f"{size:.2f} {units[-1]}"
 
 
 def format_duration(seconds: float) -> str:
