@@ -237,6 +237,7 @@ async def download_media(
     audio_only: bool = False,
     convert_mp3: bool = False,
     max_resolution: int = DEFAULT_MAX_RESOLUTION,
+    filename_tag: str = "",
     reporter: ProgressReporter | None = None,
     cancel_event: asyncio.Event | None = None,
     register_cancel_hook: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
@@ -245,6 +246,7 @@ async def download_media(
     if is_explicit_playlist_url(url):
         raise YtdlError("Playlist and channel downloads are unsupported.")
 
+    output_tag = f" [{filename_tag}]" if filename_tag else ""
     options = [
         "--no-playlist",
         "--newline",
@@ -258,7 +260,7 @@ async def download_media(
         "--paths",
         f"home:{download_dir}",
         "-o",
-        "%(title).80B [%(id)s].%(ext)s",
+        f"%(title).80B [%(id)s]{output_tag}.%(ext)s",
         "--progress-template",
         "download:YTPROGRESS|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|"
         "%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.title)s",

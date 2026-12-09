@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 from functools import partial
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 from .command_menus import link_expiry_page, open_files_menu, open_local_link_menu, show_tasks
+from .download_tasks import parse_download_mode
 from .handlers import (
     AppContext,
     _is_http_url,
@@ -21,31 +22,47 @@ from .handlers import (
     handle_mirror,
     handle_yt,
     inspect_metadata,
+    owns_command_message,
 )
 from .inline_menu import MenuAction, MenuClick, MenuPage, display_name, is_owner_chat, open_inline_menu
-from .ytdl import ALLOWED_RESOLUTIONS, DEFAULT_MAX_RESOLUTION, YtdlError, is_explicit_playlist_url
+from .queue import TaskRecord
+from .ytdl import ALLOWED_RESOLUTIONS, DEFAULT_MAX_RESOLUTION, YtdlError, is_explicit_playlist_url, is_youtube_url
 
 
-async def _submit(click: MenuClick, *, command: str, source: str, option: str = "") -> None:
+async def download_progress_message(origin: Any, ctx: AppContext) -> Any:
+    if owns_command_message(origin, ctx):
+        return origin
+    return await origin.reply("Preparing download...")
+
+
+async def submit_from_menu(
+    click: MenuClick, start: Callable[[Any, MenuClick], Awaitable[TaskRecord | None]],
+) -> None:
     await click.show(MenuPage("Submitting the request..."))
-    args = " ".join(part for part in (source, option) if part)
-    progress = click.origin
-    if click.ctx.self_id is not None and getattr(progress, "sender_id", None) != click.ctx.self_id:
-        progress = await progress.reply("Preparing download...")
-    if command == "link":
-        task = await handle_link(progress, args, click.ctx, reply_event=click.origin)
-    elif command == "mirror":
-        task = await handle_mirror(progress, args, click.ctx)
-    else:
-        task = await handle_yt(progress, args, click.ctx, audio_only=command == "ytaudio")
-
+    revision = click.menu.revision
+    progress = await download_progress_message(click.origin, click.ctx)
+    task = await start(progress, click)
     if task is None:
-        await click.show(MenuPage("See the message in this chat for details."))
+        if click.menu.revision == revision:
+            await click.show(MenuPage("See the message in this chat for details."))
         return
     await click.show(MenuPage(
         f"Queued task `{task.id}`. Follow its progress in this chat.",
         [[("View tasks", show_tasks)]],
     ))
+
+
+async def _submit(click: MenuClick, *, command: str, source: str, option: str = "") -> None:
+    args = " ".join(part for part in (source, option) if part)
+
+    async def start(progress: Any, menu: MenuClick) -> TaskRecord | None:
+        if command == "link":
+            return await handle_link(progress, args, click.ctx, reply_event=click.origin, menu=menu)
+        if command == "mirror":
+            return await handle_mirror(progress, args, click.ctx, menu=menu)
+        return await handle_yt(progress, args, click.ctx, audio_only=command == "ytaudio", menu=menu)
+
+    await submit_from_menu(click, start)
 
 
 def _video_page(url: str, heights: list[int] | None = None, back: MenuAction | None = None) -> MenuPage:
@@ -104,39 +121,61 @@ async def _choose_remote_expiry(click: MenuClick, *, source: str, back: MenuActi
     await click.show(_remote_link_page(click.origin, click.ctx, source, back=back))
 
 
-def _media_page(ctx: AppContext, url: str, text: str, heights: list[int]) -> MenuPage:
-    back = partial(_show_media, url=url, text=text, heights=heights)
+def _media_page(
+    ctx: AppContext, url: str, text: str, heights: list[int], parent: MenuAction | None = None,
+) -> MenuPage:
+    back = partial(_show_media, url=url, text=text, heights=heights, parent=parent)
     rows = [[
         ("Download video", partial(_choose_video, url=url, heights=heights, back=back)),
         ("Download audio", partial(_choose_audio, url=url, back=back)),
     ]]
     if ctx.fileserver is not None:
         rows.append([("Create direct link", partial(_choose_remote_expiry, source=url, back=back))])
+    if parent is not None:
+        rows.append([("Back", parent)])
     return MenuPage(text, rows)
 
 
-async def _show_media(click: MenuClick, *, url: str, text: str, heights: list[int]) -> None:
-    await click.show(_media_page(click.ctx, url, text, heights))
+async def _show_media(
+    click: MenuClick, *, url: str, text: str, heights: list[int], parent: MenuAction | None = None,
+) -> None:
+    await click.show(_media_page(click.ctx, url, text, heights, parent))
 
 
 async def open_media_menu(origin: Any, ctx: AppContext, url: str, text: str, heights: list[int]) -> bool:
     return await open_inline_menu(origin, ctx, _media_page(ctx, url, text, heights))
 
 
-def _mirror_page(ctx: AppContext, url: str) -> MenuPage:
+def _mirror_page(ctx: AppContext, url: str, parent: MenuAction | None = None) -> MenuPage:
     buttons = [("Upload to Telegram", partial(_submit, command="mirror", source=url))]
     if ctx.fileserver is not None:
         buttons.append(("Create direct link", partial(_choose_remote_expiry, source=url, back=partial(
-            _show_mirror, url=url,
+            _show_mirror, url=url, parent=parent,
         ))))
-    return MenuPage("**Mirror download**\nChoose where to receive the file.", [buttons])
+    rows = [buttons]
+    if parent is not None:
+        rows.append([("Back", parent)])
+    return MenuPage("**Mirror download**\nChoose where to receive the file.", rows)
 
 
-async def _show_mirror(click: MenuClick, *, url: str) -> None:
-    await click.show(_mirror_page(click.ctx, url))
+async def _show_mirror(click: MenuClick, *, url: str, parent: MenuAction | None = None) -> None:
+    await click.show(_mirror_page(click.ctx, url, parent))
+
+
+async def show_source_download(click: MenuClick, *, url: str, back: MenuAction) -> None:
+    if is_youtube_url(url):
+        if is_explicit_playlist_url(url):
+            await click.show(MenuPage("Choose the URL of a single video.", [[("Back", back)]]))
+            return
+        await _show_media(click, url=url, text="**YouTube download**", heights=[], parent=back)
+    else:
+        await _show_mirror(click, url=url, parent=back)
 
 
 async def open_download_menu(origin: Any, ctx: AppContext, cmd: str, args: str) -> bool:
+    _, mode = parse_download_mode(args)
+    if mode != "ask":
+        return False
     if cmd in {"yt", "ytaudio"} and ctx.queue is not None:
         if _is_http_url(args) and not is_explicit_playlist_url(args):
             page = _video_page(args) if cmd == "yt" else _audio_page(args)

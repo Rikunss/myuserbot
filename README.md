@@ -84,6 +84,7 @@ The menus appear as replies, and only the userbot owner can use their buttons. S
 | Command | Buttons |
 | --- | --- |
 | `.help` | Browse command descriptions and syntax by category. |
+| `.menu` | Open Tasks, Files, Links, and System from one dashboard. |
 | `.status` or `.history [count]` | Page through active or recent tasks. Confirm cancellation or retry an eligible task with a saved source. Bare `.cancel` and `.retry` also open these menus. |
 | `.ls [keyword]` or `.del` | Browse files, sort by name, size, or date, and select an item to create a link or confirm deletion. Type a keyword after `.ls` to filter names. |
 | `.links [page]` or `.unlink` | Browse active links, send one privately, or confirm sharing or revocation. |
@@ -92,12 +93,25 @@ The menus appear as replies, and only the userbot owner can use their buttons. S
 | `.info <url>` | Preview a video, then choose video, audio, or direct-link options. For a standalone preview, type `@your_bot info <url>` in Telegram. |
 | `.mirror <url>` | Choose a Telegram upload or a direct link. For a magnet, open folders and select the files to download. |
 | `.link [url\|filename]` | Browse local files or choose an expiry for a source. An explicit `--ttl` skips the expiry menu. |
+| `.grab` as a reply | Pick a URL or Telegram attachment, then choose an upload or direct link. |
 
 Links created in a shared chat go to the owner's private chat by default. To post one in the current chat, use **Share here** in `.links` or add `--share` at the end of `.link`.
 
 Send `.batch` with one URL per line to queue downloads and open task controls. Reply to a `.torrent` attachment with `.mirror` to queue it, or with `.link` to choose its link expiry. Run `.cookie` in Saved Messages.
 
 In the magnet file picker, use **⬅️** and **➡️** to change pages and **⬆️ Parent folder** to go up one level. Tap the files you want, then **Download selected files**. The text picker uses `.files` and `.select`.
+
+### Download From a Reply
+
+Reply to a message with `.grab` to choose a link or an attached document or photo. For a YouTube link, the menu also offers video quality and audio format. Direct-link results use the same private delivery rules as `.link`.
+
+With text commands, reply to the original message again using `.grab 1 upload`, `.grab 1 link --ttl 2h`, or `.grab file link`. The number comes from the source list. Attachments are saved under `DOWNLOAD_DIR/telegram-<task_id>`. Successful uploads apply `AUTO_DELETE`.
+
+### Repeated Downloads
+
+When a request matches an active URL and download format, the bot opens the existing task. For a completed download that still has a verified copy on disk, choose **Reuse saved file** or **Download again**. Reusing a saved copy preserves it. The bot records files for reuse on new downloads, and retained copies are discoverable while their task records remain in history.
+
+Append `--reuse` or `--fresh` to a URL command to choose through text. New YouTube downloads include the task ID in the filename so separate downloads keep their own versions.
 
 ## Cloudflare Tunnel Setup for Direct Links Behind CGNAT
 

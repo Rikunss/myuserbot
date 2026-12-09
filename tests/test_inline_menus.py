@@ -147,6 +147,85 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         await self.press(retry)
         self.assertEqual(len(self.queue.list_history()), 4)
 
+    async def test_dashboard_opens_each_section_and_falls_back_to_text(self) -> None:
+        await self.send(Message(".menu"))
+        for button, title in (
+            ("Tasks", "Active Tasks"), ("Files", "Download Folder"),
+            ("Links", "Active Direct Links"), ("System", "System Status"),
+        ):
+            await self.press(button)
+            self.assertIn(title, self.page["text"])
+            await self.press("Menu")
+        self.ctx.magnet_menu_username = None
+        message = Message(".menu")
+        await self.send(message)
+        for command in (".status", ".ls", ".links", ".sys"):
+            self.assertIn(command, message.edits[-1])
+
+    async def test_grab_lists_distinct_urls_and_uses_selected_format(self) -> None:
+        source = Message("Read https://example.com/archive.zip, or https://example.com/archive.zip.")
+        source.web_preview = object()
+        source.document = object()
+        source.file = SimpleNamespace(name="preview.jpg")
+        source.get_entities_text = Mock(return_value=[
+            (SimpleNamespace(url="https://youtu.be/sample"), "Watch the video"),
+        ])
+        command = Message(".grab")
+        command.get_reply_message = AsyncMock(return_value=source)
+        await self.send(command)
+        labels = list(self.buttons())
+        self.assertEqual(len(labels), 2)
+        self.assertEqual(self.queue.list_history(), [])
+        await self.press(next(label for label in labels if "Watch the video" in label))
+        await self.press("Download audio")
+        await self.press("MP3")
+        self.assertEqual(self.queue.list_history(1)[0]["retry_cmd"], "https://youtu.be/sample mp3")
+
+    async def test_grab_streams_attachment_to_disk_and_links_it_privately(self) -> None:
+        await self.queue.start()
+        output_paths = []
+
+        async def download(*, file, progress_callback):
+            path = Path(file)
+            output_paths.append(path)
+            path.write_bytes(b"report")
+            await progress_callback(6, 6)
+            return str(path)
+
+        attachment = SimpleNamespace(
+            id=12, document=object(), file=SimpleNamespace(name=r"..\report..pdf", size=6),
+            download_media=AsyncMock(side_effect=download),
+        )
+        command = Message(".grab", chat_id=-123, message_id=8)
+        command.get_reply_message = AsyncMock(return_value=attachment)
+        await self.send(command)
+        await self.press(self.button_for("Attachment"))
+        attachment.download_media.assert_not_awaited()
+        await self.press("Create direct link")
+        await self.press("2h")
+        await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+        entry, = self.links.list_active(limit=5)
+        self.assertEqual(entry.file_path, output_paths[0])
+        self.assertEqual(entry.filename, "report.pdf")
+        self.assertEqual(entry.file_path.read_bytes(), b"report")
+        self.assertIn(entry.token, self.client.send_message.await_args.args[1])
+        self.assertNotIn(entry.token, command.edits[-1])
+
+        self.ctx.magnet_menu_username = None
+        command = Message(".grab", chat_id=-123)
+        command.get_reply_message = AsyncMock(return_value=attachment)
+        await self.send(command)
+        self.assertIn(".grab file upload", command.edits[-1])
+
+        command.raw_text = ".grab file upload"
+        with patch("bot.handlers.upload_files", return_value=1) as upload:
+            await self.send(command)
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+        self.assertEqual(upload.await_args.args[:2], (self.ctx.client, command.chat_id))
+        self.assertEqual(upload.await_args.args[2], [output_paths[1]])
+        self.assertFalse(output_paths[1].exists())
+        self.assertTrue(entry.file_path.is_file())
+
     async def test_file_search_sort_and_confirmed_exact_deletion(self) -> None:
         folder = self.ctx.config.download_dir
         (folder / "all").write_bytes(b"a")
@@ -289,6 +368,96 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         await self.press("Create direct link")
         await self.press("2h")
         self.assertEqual(self.queue.list_history(1)[0]["retry_cmd"], "https://example.com/archive.zip --ttl 2h")
+
+    async def test_duplicate_downloads_open_one_active_task_per_format(self) -> None:
+        url = "https://youtu.be/same"
+        first, second = Message(f".yt {url} 720"), Message(f".link {url} --ttl 2h")
+        await asyncio.gather(self.send(first), self.send(second))
+        task, = self.queue.get_active_tasks()
+        self.assertIn(task.id, second.edits[-1])
+        self.assertIn(task.id, self.page["text"])
+        self.assertIn("Refresh", self.buttons())
+
+        await self.send(Message(f".yt {url}"))
+        await self.press("720p (default)")
+        self.assertIn(task.id, self.page["text"])
+        self.assertEqual(len(self.queue.list_history()), 1)
+
+        await self.send(Message(f".yt {url} 480"))
+        await self.send(Message(f".ytaudio {url} mp3"))
+        self.assertEqual({row["retry_cmd"] for row in self.queue.list_history()}, {
+            f"{url} 720", f"{url} 480", f"{url} mp3",
+        })
+
+    async def test_retained_file_survives_restart_and_reuse_with_auto_delete(self) -> None:
+        await self.queue.start()
+        url = "https://youtu.be/retained"
+        path = self.ctx.config.download_dir / "sample.mp4"
+        path.write_bytes(b"video")
+        with (
+            patch("bot.handlers.download_media", return_value=path) as download,
+            patch("bot.handlers.upload_files", return_value=1) as upload,
+        ):
+            await self.send(Message(f".link {url} --ttl 2h", chat_id=42))
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+            entry, = self.links.list_active(limit=5)
+            await self.queue.stop()
+            self.queue = TaskQueue(self.ctx.config.db_path, self.ctx.config.temp_dir)
+            self.addAsyncCleanup(self.queue.stop)
+            self.ctx.queue = self.queue
+            await self.queue.start()
+
+            self.ctx.magnet_menu_username = None
+            text_offer = Message(f".yt {url} 720")
+            await self.send(text_offer)
+            self.assertIn("--reuse", text_offer.edits[-1])
+            self.assertIn("--fresh", text_offer.edits[-1])
+            self.ctx.magnet_menu_username = "menu_bot"
+
+            command = Message(f".yt {url} 720", chat_id=-123)
+            await self.send(command)
+            self.assertIn("Reuse saved file", self.buttons())
+            self.assertEqual(len(self.queue.list_history()), 1)
+            await self.press("Reuse saved file")
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+            download.assert_awaited_once()
+            self.assertEqual(upload.await_args.args[:2], (self.ctx.client, command.chat_id))
+            self.assertFalse(upload.await_args.kwargs["auto_delete"])
+            self.assertEqual(self.links.resolve_request(entry.token, path.name), path)
+
+            await self.send(Message(f".yt {url} 720"))
+            path.write_bytes(b"replacement content")
+            await self.press("Reuse saved file")
+            self.assertIn("no longer available", self.page["text"])
+            self.assertEqual(len(self.queue.list_history()), 2)
+            download.assert_awaited_once()
+
+    async def test_download_again_fetches_into_a_separate_aria2_folder(self) -> None:
+        await self.queue.start()
+        self.ctx.mirror = object()
+        url = "https://example.com/repeat.zip"
+        paths = []
+
+        async def fetch(_client, *, download_dir, **kwargs):
+            path = download_dir / "repeat.zip"
+            paths.append(path)
+            path.write_bytes(b"archive")
+            return path
+
+        with (
+            patch("bot.handlers.download_via_aria2", side_effect=fetch),
+            patch("bot.handlers.upload_files", return_value=1),
+        ):
+            await self.send(Message(f".link {url} --ttl 2h", chat_id=42))
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+            await self.send(Message(f".mirror {url}"))
+            await self.press("Upload to Telegram")
+            await self.press("Download again")
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+        self.assertEqual(len(paths), 2)
+        self.assertNotEqual(paths[0].parent, paths[1].parent)
+        self.assertTrue(paths[0].is_file())
+        self.assertFalse(paths[1].parent.exists())
 
     async def test_torrent_link_uses_the_original_reply_after_expiry_selection(self) -> None:
         await self.queue.start()

@@ -12,6 +12,7 @@ import shutil
 import sys
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -19,9 +20,16 @@ from urllib.parse import urlparse
 from .auth import is_owner
 from .config import Config
 from .cookies import MAX_COOKIE_FILE_BYTES, CookieInputError, parse_youtube_cookies, write_youtube_cookies
+from .download_tasks import (
+    DownloadOutput,
+    DownloadRequest,
+    create_task_download_dir,
+    parse_download_mode,
+    submit_download,
+)
 from .fileserver import FileServer, LinkEntry, is_path_within_dir
 from .inline_bot import send_inline_menu
-from .inline_menu import InlineMenu, display_name, is_owner_chat
+from .inline_menu import InlineMenu, MenuClick, display_name, is_owner_chat
 from .magnet_menu import MagnetSelection, format_magnet_page, get_magnet_page
 from .media import prepare_upload_paths
 from .mirror import Aria2Client, TorrentFile, download_via_aria2
@@ -134,12 +142,24 @@ async def safe_edit(target: Any, text: str) -> bool:
             return False
 
 
+def owns_command_message(event: Any, ctx: AppContext) -> bool:
+    return ctx.self_id is None or getattr(event, "sender_id", None) == ctx.self_id
+
+
+async def command_feedback(event: Any, ctx: AppContext, text: str) -> None:
+    if owns_command_message(event, ctx):
+        await safe_edit(event, text)
+    else:
+        await event.reply(text)
+
+
 def _help_sections(prefix: str) -> dict[str, tuple[str, str]]:
     p = prefix
     return {
         "system": (
             "System",
             f"`{p}help` — Browse available commands\n"
+            f"`{p}menu` — Open Tasks, Files, Links, and System controls\n"
             f"`{p}ping` — Check bot responsiveness and message edit latency\n"
             f"`{p}sys` — Show system, storage, CPU, RAM, battery, and service information\n"
             f"`{p}speedtest` — Test internet latency, download speed, and upload speed\n"
@@ -158,6 +178,7 @@ def _help_sections(prefix: str) -> dict[str, tuple[str, str]]:
         "mirror": (
             "Mirror & Storage",
             f"`{p}mirror <url|magnet>` — Download with aria2, or reply to a `.torrent` file\n"
+            f"`{p}grab` — Reply to a message to pick a URL or download its attachment\n"
             f"`{p}files <id> [folder <number>] [page]` — Browse folders and files in a magnet download\n"
             f"`{p}select <id> <1,3-5|all>` — Select magnet files and start downloading\n"
             f"`{p}ls [keyword] [--sort name|size|date] [--page N]` — Search and sort downloaded files\n"
@@ -350,6 +371,7 @@ async def _upload_with_split(
     reporter: ProgressReporter,
     target_path: Path,
     selected_files: list[Path] | None = None,
+    preserve_source: bool = False,
 ) -> tuple[int, int]:
     """Split files that exceed the upload limit, then upload them to the Telegram chat."""
     assert ctx.queue is not None
@@ -373,21 +395,22 @@ async def _upload_with_split(
         cancel_event=task.cancel_event,
         selected_files=selected_files,
     )
-    if selected_files is None:
+    if selected_files is None and not preserve_source:
         ctx.queue.track_partial_paths(task, upload_paths)
 
     ctx.queue.set_status(task, "upload")
+    auto_delete = ctx.config.auto_delete and not preserve_source
     uploaded = await upload_files(
         ctx.client,
         event.chat_id,
         upload_paths,
         reply_to=getattr(event, "id", None),
         reporter=reporter,
-        auto_delete=ctx.config.auto_delete,
+        auto_delete=auto_delete,
         cancel_event=task.cancel_event,
     )
 
-    if ctx.config.auto_delete:
+    if auto_delete:
         for orig in originals_split:
             orig.unlink(missing_ok=True)
         if target_path.is_dir():
@@ -398,12 +421,34 @@ async def _upload_with_split(
     return uploaded, total_size
 
 
-async def handle_yt(event: Any, args: str, ctx: AppContext, *, audio_only: bool) -> TaskRecord | None:
+async def deliver_upload(
+    event: Any, ctx: AppContext, task: TaskRecord, reporter: ProgressReporter, output: DownloadOutput,
+    reused: bool,
+) -> str:
+    uploaded, size = await _upload_with_split(
+        ctx=ctx, task=task, event=event, reporter=reporter, target_path=output.path,
+        selected_files=output.selected_files, preserve_source=reused,
+    )
+    name = output.path.name
+    if output.selected_files:
+        name = (
+            output.selected_files[0].name if len(output.selected_files) == 1
+            else f"{len(output.selected_files)} selected files"
+        )
+    upload_note = f" ({uploaded} uploads)" if uploaded > 1 else ""
+    delete_note = " (local copy deleted)" if ctx.config.auto_delete and not reused else ""
+    return f"Completed task `{task.id}` for `{display_name(name)}` ({format_bytes(size)}){upload_note}{delete_note}"
+
+
+async def handle_yt(
+    event: Any, args: str, ctx: AppContext, *, audio_only: bool, menu: MenuClick | None = None,
+) -> TaskRecord | None:
     """Handle the .yt and .ytaudio commands."""
     if ctx.queue is None:
         await safe_edit(event, "The task queue is unavailable.")
         return
 
+    args, mode = parse_download_mode(args)
     tokens = args.split()
     if not tokens:
         p = ctx.config.cmd_prefix
@@ -434,17 +479,15 @@ async def handle_yt(event: Any, args: str, ctx: AppContext, *, audio_only: bool)
                 await safe_edit(event, str(exc))
                 return
 
-    if not await _ensure_space_or_reply(event, ctx):
-        return
-
     kind = "ytaudio" if audio_only else "yt"
     if audio_only:
         retry_cmd = f"{url} mp3" if convert_mp3 else url
+        download_format = "audio:mp3" if convert_mp3 else "audio:original"
     else:
         retry_cmd = f"{url} {max_res}"
+        download_format = f"video:{max_res}"
 
-    async def _runner(task: TaskRecord) -> str:
-        reporter = _make_reporter(task, event)
+    async def fetch(task: TaskRecord, reporter: ProgressReporter, _fresh: bool) -> DownloadOutput:
         assert task.temp_dir is not None
         out_path = await download_media(
             url,
@@ -454,31 +497,18 @@ async def handle_yt(event: Any, args: str, ctx: AppContext, *, audio_only: bool)
             audio_only=audio_only,
             convert_mp3=convert_mp3,
             max_resolution=max_res,
+            filename_tag=task.id,
             reporter=reporter,
             cancel_event=task.cancel_event,
             register_cancel_hook=task.cancel_hooks.append,
         )
         ctx.queue.track_partial_path(task, out_path)
-        parts_count, size_bytes = await _upload_with_split(
-            ctx=ctx,
-            task=task,
-            event=event,
-            reporter=reporter,
-            target_path=out_path,
-        )
-        part_note = f" ({parts_count} parts)" if parts_count > 1 else ""
-        deleted_note = " (local file deleted)" if ctx.config.auto_delete else ""
-        return (
-            f"Completed task `{task.id}` for `{out_path.name}` "
-            f"({format_bytes(size_bytes)}){part_note}{deleted_note}"
-        )
+        return DownloadOutput(out_path)
 
-    async def _on_finish(summary: str) -> None:
-        await safe_edit(event, summary)
-
-    task = ctx.queue.submit(kind, url, _runner, on_finish=_on_finish, retry_cmd=retry_cmd)
-    await safe_edit(event, f"Queued task `{task.id}` (`{kind}`).")
-    return task
+    return await submit_download(
+        event, ctx, DownloadRequest(kind, url, download_format, retry_cmd),
+        fetch, partial(deliver_upload, event, ctx), mode=mode, menu=menu,
+    )
 
 
 async def get_torrent_reply(event: Any) -> tuple[Any, str] | None:
@@ -506,12 +536,13 @@ async def _extract_torrent_reply(event: Any) -> tuple[bytes, str] | None:
     return bytes(data), name
 
 
-async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | None:
+async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuClick | None = None) -> TaskRecord | None:
     """Handle .mirror with a URL, a magnet link, or a reply to a .torrent file."""
     if ctx.queue is None or ctx.mirror is None:
         await safe_edit(event, "Mirroring requires aria2 and an active task queue.")
         return
 
+    args, mode = parse_download_mode(args)
     uri = args.strip()
     torrent_bytes: bytes | None = None
     source_label = uri
@@ -526,20 +557,15 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
             return
         torrent_bytes, source_label = torrent_data
 
-    if not await _ensure_space_or_reply(event, ctx):
-        return
-
     is_magnet = uri.lower().startswith("magnet:")
+    download_format = ("magnet:selected" if is_magnet else "file") if uri else None
 
-    async def _runner(task: TaskRecord) -> str:
-        reporter = _make_reporter(task, event)
+    async def fetch(task: TaskRecord, reporter: ProgressReporter, fresh: bool) -> DownloadOutput:
         assert ctx.mirror is not None
         download_dir = ctx.config.download_dir
         selected_paths: list[Path] = []
-        if is_magnet:
-            download_dir = download_dir.resolve() / f"mirror-{task.id}"
-            download_dir.mkdir(exist_ok=False)
-            ctx.queue.track_partial_path(task, download_dir)
+        if is_magnet or fresh:
+            download_dir = create_task_download_dir(ctx, task, "mirror")
 
         async def _choose_files(files: list[TorrentFile]) -> set[int]:
             choice = asyncio.get_running_loop().create_future()
@@ -581,33 +607,18 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
             track_path=None if is_magnet else lambda p: ctx.queue.track_partial_path(task, p),
             choose_files=_choose_files if is_magnet else None,
         )
+        if fresh and not is_magnet:
+            out_path = out_path.resolve(strict=True)
+            if not out_path.is_relative_to(download_dir):
+                raise ValueError("The new download is outside its task folder.")
+            return DownloadOutput(download_dir, [out_path] if out_path.is_file() else None)
         ctx.queue.track_partial_path(task, out_path)
-        parts_count, size_bytes = await _upload_with_split(
-            ctx=ctx,
-            task=task,
-            event=event,
-            reporter=reporter,
-            target_path=out_path,
-            selected_files=selected_paths if is_magnet else None,
-        )
-        part_note = f" ({parts_count} uploads)" if parts_count > 1 else ""
-        deleted_note = " (local files deleted)" if ctx.config.auto_delete else ""
-        name = out_path.name
-        if selected_paths:
-            name = selected_paths[0].name if len(selected_paths) == 1 else f"{len(selected_paths)} magnet files"
-        return (
-            f"Completed task `{task.id}` for `{name}` "
-            f"({format_bytes(size_bytes)}){part_note}{deleted_note}"
-        )
+        return DownloadOutput(out_path, selected_paths if is_magnet else None)
 
-    async def _on_finish(summary: str) -> None:
-        await safe_edit(event, summary)
-
-    task = ctx.queue.submit(
-        "mirror", source_label, _runner, on_finish=_on_finish, retry_cmd=uri or None
+    return await submit_download(
+        event, ctx, DownloadRequest("mirror", source_label, download_format, uri or None),
+        fetch, partial(deliver_upload, event, ctx), mode=mode, menu=menu,
     )
-    await safe_edit(event, f"Queued task `{task.id}` (`mirror`).")
-    return task
 
 
 async def handle_files(event: Any, args: str, ctx: AppContext) -> None:
@@ -956,7 +967,7 @@ async def handle_batch(event: Any, args: str, ctx: AppContext) -> int | None:
             task = None
 
         if task is None:
-            results.append(f"• URL {index} — could not queue the task. See its progress message.")
+            results.append(f"• URL {index} — see its progress message for details.")
         else:
             queued += 1
             results.append(f"• URL {index} — `{task.id}` (`{task.kind}`)")
@@ -1037,13 +1048,33 @@ async def send_private_links(ctx: AppContext, text: str) -> str:
     return "Sent the direct link information to your private chat."
 
 
-async def handle_link(event: Any, args: str, ctx: AppContext, *, reply_event: Any = None) -> TaskRecord | None:
+async def deliver_links(
+    event: Any, ctx: AppContext, output: DownloadOutput, ttl_hours: float, *, share: bool = False,
+) -> str:
+    fileserver = ctx.fileserver
+    assert fileserver is not None
+    entries = (
+        [fileserver.store.create_link(path, ttl_hours) for path in output.selected_files]
+        if output.selected_files is not None
+        else _create_links_for_target(output.path, fileserver, ttl_hours)
+    )
+    if not entries:
+        return "There are no shareable files in this folder."
+    target_name = entries[0].filename if len(entries) == 1 else output.path.name
+    summary = _format_links_reply(entries, fileserver, target_name, ttl_hours)
+    return await send_private_links(ctx, summary) if not share and not is_owner_chat(event, ctx) else summary
+
+
+async def handle_link(
+    event: Any, args: str, ctx: AppContext, *, reply_event: Any = None, menu: MenuClick | None = None,
+) -> TaskRecord | None:
     """Create direct links for .link without uploading files to Telegram."""
     if ctx.fileserver is None:
         await safe_edit(event, "The file server is unavailable.")
         return
 
     usage = f"Use `{ctx.config.cmd_prefix}link <url|filename> [--ttl 2h] [--share]` or reply to a `.torrent` file."
+    args, mode = parse_download_mode(args)
     try:
         raw, ttl_hours, ttl_arg, share = _parse_link_args(args, ctx.fileserver.ttl_hours)
     except ValueError as exc:
@@ -1056,11 +1087,6 @@ async def handle_link(event: Any, args: str, ctx: AppContext, *, reply_event: An
 
     torrent_bytes: bytes | None = None
     source_label = raw
-
-    async def _result_text(summary: str) -> str:
-        if not share and not is_owner_chat(event, ctx):
-            return await send_private_links(ctx, summary)
-        return summary
 
     if not raw:
         torrent_data = await _extract_torrent_reply(reply_event if reply_event is not None else event)
@@ -1076,14 +1102,10 @@ async def handle_link(event: Any, args: str, ctx: AppContext, *, reply_event: An
             await safe_edit(event, f"File `{raw}` was not found in `{ctx.config.download_dir}`.")
             return
         try:
-            entries = _create_links_for_target(existing, ctx.fileserver, ttl_hours)
+            summary = await deliver_links(event, ctx, DownloadOutput(existing), ttl_hours, share=share)
         except ValueError as exc:
             await safe_edit(event, str(exc))
             return
-        if not entries:
-            await safe_edit(event, f"There are no shareable files in `{raw}`.")
-            return
-        summary = await _result_text(_format_links_reply(entries, ctx.fileserver, existing.name, ttl_hours))
         await safe_edit(event, summary)
         return
 
@@ -1091,15 +1113,12 @@ async def handle_link(event: Any, args: str, ctx: AppContext, *, reply_event: An
     if ctx.queue is None:
         await safe_edit(event, "The task queue is unavailable.")
         return
-    if not await _ensure_space_or_reply(event, ctx):
-        return
+    use_youtube = torrent_bytes is None and is_youtube_url(raw)
 
-    async def _runner(task: TaskRecord) -> str:
-        reporter = _make_reporter(task, event)
+    async def fetch(task: TaskRecord, reporter: ProgressReporter, fresh: bool) -> DownloadOutput:
         assert task.temp_dir is not None
-        assert ctx.fileserver is not None
 
-        if torrent_bytes is None and is_youtube_url(raw):
+        if use_youtube:
             out_path = await download_media(
                 raw,
                 download_dir=ctx.config.download_dir,
@@ -1107,6 +1126,7 @@ async def handle_link(event: Any, args: str, ctx: AppContext, *, reply_event: An
                 cookies_file=ctx.config.active_ytdlp_cookies_file,
                 audio_only=False,
                 max_resolution=DEFAULT_MAX_RESOLUTION,
+                filename_tag=task.id,
                 reporter=reporter,
                 cancel_event=task.cancel_event,
                 register_cancel_hook=task.cancel_hooks.append,
@@ -1114,33 +1134,34 @@ async def handle_link(event: Any, args: str, ctx: AppContext, *, reply_event: An
         else:
             if ctx.mirror is None:
                 raise RuntimeError("The aria2 mirror service is unavailable.")
+            download_dir = create_task_download_dir(ctx, task, "download") if fresh else ctx.config.download_dir
             out_path = await download_via_aria2(
                 ctx.mirror,
                 uri=raw or None,
                 torrent_bytes=torrent_bytes,
-                download_dir=ctx.config.download_dir,
+                download_dir=download_dir,
                 reporter=reporter,
                 cancel_event=task.cancel_event,
                 register_cancel_hook=task.cancel_hooks.append,
                 track_path=lambda p: ctx.queue.track_partial_path(task, p),
             )
+            if fresh and not out_path.resolve(strict=True).is_relative_to(download_dir):
+                raise ValueError("The new download is outside its task folder.")
 
-        entries = _create_links_for_target(out_path, ctx.fileserver, ttl_hours)
-        return await _result_text(_format_links_reply(entries, ctx.fileserver, out_path.name, ttl_hours))
+        ctx.queue.track_partial_path(task, out_path)
+        return DownloadOutput(out_path)
 
-    async def _on_finish(summary: str) -> None:
-        await safe_edit(event, summary)
+    async def deliver(
+        task: TaskRecord, reporter: ProgressReporter, output: DownloadOutput, reused: bool,
+    ) -> str:
+        return await deliver_links(event, ctx, output, ttl_hours, share=share)
 
+    download_format = (f"video:{DEFAULT_MAX_RESOLUTION}" if use_youtube else "file") if remote else None
     retry_cmd = f"{raw} --ttl {ttl_arg}" if ttl_arg is not None else raw
-    task = ctx.queue.submit(
-        "link",
-        source_label,
-        _runner,
-        on_finish=_on_finish,
-        retry_cmd=retry_cmd if remote else None,
+    return await submit_download(
+        event, ctx, DownloadRequest("link", source_label, download_format, retry_cmd if remote else None),
+        fetch, deliver, mode=mode, menu=menu,
     )
-    await safe_edit(event, f"Queued task `{task.id}` (`link`).")
-    return task
 
 
 def parse_links_page(args: str) -> int:
@@ -1328,7 +1349,7 @@ async def handle_retry(event: Any, args: str, ctx: AppContext) -> TaskRecord | N
     if not retry_cmd:
         await safe_edit(
             event,
-            f"Task `{task_id}` has no saved source for retry. This includes tasks started from a `.torrent` reply.",
+            f"Task `{task_id}` has no saved source for retry. Submit the original attachment again.",
         )
         return
 
@@ -1353,6 +1374,16 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         return False
 
     cmd, args = parsed
+    if cmd == "menu":
+        from .command_menus import handle_dashboard
+
+        await handle_dashboard(event, ctx)
+        return True
+    if cmd == "grab":
+        from .reply_download import handle_grab
+
+        await handle_grab(event, args, ctx)
+        return True
     if ctx.client is not None and ctx.magnet_menu_username:
         from .command_menus import open_command_menu
         from .download_menus import open_download_menu

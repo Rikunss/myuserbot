@@ -42,6 +42,8 @@ class TaskRecord:
     cancel_hooks: list[CancelHook] = field(default_factory=list)
     tracked_paths: list[Path] = field(default_factory=list)
     asyncio_task: asyncio.Task[Any] | None = None
+    download_format: str | None = None
+    download_output: str | None = None
 
 
 TaskRunner = Callable[[TaskRecord], Awaitable[str]]
@@ -94,6 +96,8 @@ class TaskQueue:
                     temp_dir TEXT,
                     partial_paths TEXT,
                     retry_cmd TEXT,
+                    download_format TEXT,
+                    download_output TEXT,
                     error TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
@@ -105,6 +109,14 @@ class TaskQueue:
                 conn.execute("ALTER TABLE tasks ADD COLUMN partial_paths TEXT")
             if "retry_cmd" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN retry_cmd TEXT")
+            if "download_format" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN download_format TEXT")
+            if "download_output" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN download_output TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS tasks_completed_downloads ON tasks(source, download_format, updated_at) "
+                "WHERE status = 'completed' AND download_output IS NOT NULL"
+            )
             if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
                 conn.executemany(
                     "UPDATE tasks SET status = ? WHERE status = ?",
@@ -197,15 +209,16 @@ class TaskQueue:
             conn.execute(
                 """
                 INSERT INTO tasks (
-                    id, kind, source, status, temp_dir, partial_paths, retry_cmd, error,
+                    id, kind, source, status, temp_dir, partial_paths, retry_cmd, download_format, download_output, error,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
                     temp_dir = excluded.temp_dir,
                     partial_paths = excluded.partial_paths,
                     retry_cmd = excluded.retry_cmd,
+                    download_output = excluded.download_output,
                     error = excluded.error,
                     updated_at = excluded.updated_at
                 """,
@@ -217,6 +230,8 @@ class TaskQueue:
                     str(task.temp_dir) if task.temp_dir else None,
                     partials_json,
                     task.retry_cmd,
+                    task.download_format,
+                    task.download_output,
                     task.error,
                     task.created_at,
                     time.time(),
@@ -252,6 +267,24 @@ class TaskQueue:
                 (task_id.strip().lower(),),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def find_active_download(self, source: str, download_format: str) -> TaskRecord | None:
+        return next(
+            (task for task in self.get_active_tasks() if task.source == source and task.download_format == download_format),
+            None,
+        )
+
+    def completed_downloads(self, source: str, download_format: str) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT download_output FROM tasks
+                WHERE source = ? AND download_format = ? AND status = 'completed' AND download_output IS NOT NULL
+                ORDER BY updated_at DESC
+                """,
+                (source, download_format),
+            ).fetchall()
+        return [row["download_output"] for row in rows]
 
     def prune_history(self, keep_days: int | None = None) -> int:
         """Delete terminal task rows older than keep_days.
@@ -331,6 +364,7 @@ class TaskQueue:
         *,
         on_finish: Callable[[str], Awaitable[None]] | None = None,
         retry_cmd: str | None = None,
+        download_format: str | None = None,
     ) -> TaskRecord:
         """Queue a new task and return its TaskRecord."""
         task_id = uuid.uuid4().hex[:6]
@@ -344,6 +378,7 @@ class TaskQueue:
             kind=kind,
             source=source,
             retry_cmd=retry_cmd,
+            download_format=download_format,
             status="queued",
             temp_dir=task_temp,
             snapshot=ProgressSnapshot(stage="queued", filename=source[:60]),

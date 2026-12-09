@@ -19,6 +19,7 @@ from .handlers import (
     _create_links_for_target,
     _format_links_reply,
     _parse_link_args,
+    command_feedback,
     format_recent_logs,
     format_system_status,
     handle_ping,
@@ -29,6 +30,7 @@ from .handlers import (
     parse_listing_args,
     send_private_links,
 )
+from .inline_bot import send_inline_menu
 from .inline_menu import MenuAction, MenuButton, MenuClick, MenuPage, display_name, is_owner_chat, open_inline_menu
 from .storage import delete_download, format_bytes, format_duration, list_downloads, resolve_safe_download_path
 
@@ -57,11 +59,34 @@ def _confirmation(text: str, label: str, action: MenuAction, back: MenuAction) -
     return MenuPage(text, [[("Back", back), (label, action)]])
 
 
+def _dashboard_page() -> MenuPage:
+    return MenuPage("**Userbot menu**", [
+        [("Tasks", show_tasks), ("Files", _show_files)],
+        [("Links", _show_links), ("System", _show_system)],
+    ])
+
+
+async def show_dashboard(click: MenuClick) -> None:
+    await click.show(_dashboard_page())
+
+
+async def handle_dashboard(origin: Any, ctx: AppContext) -> None:
+    if await open_inline_menu(origin, ctx, _dashboard_page()):
+        return
+    prefix = ctx.config.cmd_prefix
+    await command_feedback(
+        origin,
+        ctx,
+        f"**Userbot menu**\nTasks `{prefix}status` · Files `{prefix}ls`\n"
+        f"Links `{prefix}links` · System `{prefix}sys`",
+    )
+
+
 def _task_page(
     ctx: AppContext, origin: Any, *, history: bool, page: int, limit: int, notice: str = "",
 ) -> MenuPage:
     if ctx.queue is None:
-        return MenuPage("The task queue is unavailable.")
+        return MenuPage("The task queue is unavailable.", [[("Menu", show_dashboard)]])
     heading = "Task History" if history else "Active Tasks"
     lines = [f"**{heading}**"]
     if notice:
@@ -96,7 +121,10 @@ def _task_page(
     rows.append(_navigation(page, page < pages, lambda number: partial(
         show_tasks, history=history, page=number, limit=limit,
     )))
-    rows.append([("Active tasks" if history else "History", partial(show_tasks, history=not history, limit=limit))])
+    rows.append([
+        ("Active tasks" if history else "History", partial(show_tasks, history=not history, limit=limit)),
+        ("Menu", show_dashboard),
+    ])
     return MenuPage("\n".join(lines), rows)
 
 
@@ -112,6 +140,46 @@ async def open_tasks_menu(
     if ctx.queue is None:
         return False
     return await open_inline_menu(origin, ctx, _task_page(ctx, origin, history=history, page=1, limit=limit))
+
+
+def _task_details(ctx: AppContext, origin: Any, task_id: str) -> MenuPage:
+    rows = [[("All tasks", show_tasks), ("Menu", show_dashboard)]]
+    queue = ctx.queue
+    record = queue.get_task_row(task_id) if queue is not None else None
+    if record is None or queue is None:
+        return MenuPage(f"Task `{task_id}` was not found.", rows)
+
+    lines = [f"**Task `{task_id}`**", f"{record['kind']} · {record['status']}"]
+    buttons = [("Refresh", partial(show_task, task_id=task_id))]
+    active = next((task for task in queue.get_active_tasks() if task.id == task_id), None)
+    if active is not None:
+        if active.snapshot is not None and active.snapshot.total > 0:
+            lines.append(f"{active.snapshot.stage} · {active.snapshot.percent:.1f}%")
+        buttons.append(("Cancel", partial(_confirm_cancel, task_id=task_id, page=1)))
+        if task_id in ctx.magnet_selections:
+            buttons.append(("Choose magnet files", partial(_show_task_magnet, task_id=task_id)))
+    if is_owner_chat(origin, ctx):
+        lines.append(f"`{display_name(record['source'], 100)}`")
+        if record["error"]:
+            lines.append(display_name(record["error"], 160))
+    return MenuPage("\n".join(lines), [buttons, *rows])
+
+
+async def _show_task_magnet(click: MenuClick, *, task_id: str) -> None:
+    ctx = click.ctx
+    selection = ctx.magnet_selections.get(task_id)
+    if selection is None or not selection.pending or not ctx.magnet_menu_username or ctx.client is None:
+        await show_task(click, task_id=task_id)
+        return
+    await send_inline_menu(ctx.client, ctx.magnet_menu_username, click.origin, f"magnet:{task_id}")
+
+
+async def show_task(click: MenuClick, *, task_id: str) -> None:
+    await click.show(_task_details(click.ctx, click.origin, task_id))
+
+
+async def open_task_menu(origin: Any, ctx: AppContext, task_id: str) -> bool:
+    return await open_inline_menu(origin, ctx, _task_details(ctx, origin, task_id))
 
 
 async def _confirm_cancel(click: MenuClick, *, task_id: str, page: int) -> None:
@@ -166,6 +234,7 @@ def _file_page(
     )))
     if ctx.fileserver is not None:
         rows.append([("Active links", _show_links)])
+    rows.append([("Menu", show_dashboard)])
     return MenuPage("\n".join(lines), rows)
 
 
@@ -288,7 +357,7 @@ async def _create_local_link(click: MenuClick, *, path: Path, ttl: str | None, b
 
 def _links_page(ctx: AppContext, page: int, notice: str = "") -> MenuPage:
     if ctx.fileserver is None:
-        return MenuPage("The file server is unavailable.")
+        return MenuPage("The file server is unavailable.", [[("Menu", show_dashboard)]])
     entries = ctx.fileserver.store.list_active(limit=LINK_PAGE_SIZE + 1, offset=(page - 1) * LINK_PAGE_SIZE)
     lines = [f"**Active Direct Links** · Page {page}"]
     if not entries:
@@ -301,7 +370,7 @@ def _links_page(ctx: AppContext, page: int, notice: str = "") -> MenuPage:
         for entry in entries[:LINK_PAGE_SIZE]
     ]
     rows.append(_navigation(page, len(entries) > LINK_PAGE_SIZE, lambda number: partial(_show_links, page=number)))
-    rows.append([("Browse files", _show_files)])
+    rows.append([("Browse files", _show_files), ("Menu", show_dashboard)])
     return MenuPage("\n".join(lines), rows)
 
 
@@ -385,6 +454,7 @@ async def _system_page(origin: Any, ctx: AppContext) -> MenuPage:
     rows = [[("Refresh", _show_system), ("Ping", _ping), ("Speed test", _speedtest)]]
     if is_owner_chat(origin, ctx):
         rows.append([("Logs", _show_logs), ("Restart", _confirm_restart)])
+    rows.append([("Menu", show_dashboard)])
     return MenuPage(await format_system_status(ctx), rows)
 
 
