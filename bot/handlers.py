@@ -21,7 +21,7 @@ from .config import Config
 from .cookies import MAX_COOKIE_FILE_BYTES, CookieInputError, parse_youtube_cookies, write_youtube_cookies
 from .fileserver import FileServer, LinkEntry, is_path_within_dir
 from .media import prepare_upload_paths
-from .mirror import Aria2Client, download_via_aria2
+from .mirror import Aria2Client, TorrentFile, download_via_aria2
 from .progress import ProgressReporter, ProgressSnapshot
 from .queue import TaskQueue, TaskRecord
 from .speedtest import run_speedtest
@@ -75,6 +75,14 @@ MAX_BATCH_URLS = 10
 
 
 @dataclass
+class MagnetSelection:
+    files: list[TorrentFile]
+    download_dir: Path
+    choice: asyncio.Future[set[int]]
+    cancel_event: asyncio.Event
+
+
+@dataclass
 class AppContext:
     """Konteks runtime yang dibagikan ke handler perintah."""
 
@@ -89,6 +97,7 @@ class AppContext:
     restart_requested: bool = False
     self_id: int | None = None
     cookie_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    magnet_selections: dict[str, MagnetSelection] = field(default_factory=dict)
 
 
 def parse_command(text: str | None, prefix: str) -> tuple[str, str] | None:
@@ -147,6 +156,8 @@ def build_help_text(prefix: str) -> str:
         f"`{p}cancel <id>` — Batalkan tugas dan hapus file parsial\n\n"
         "**Mirror & Storage**\n"
         f"`{p}mirror <url|magnet>` — Mirror via aria2 (atau reply file `.torrent`)\n"
+        f"`{p}files <id> [halaman]` — Lihat daftar file magnet\n"
+        f"`{p}select <id> <1,3-5|all>` — Pilih file magnet dan mulai download\n"
         f"`{p}ls [nama] [--sort name|size|date] [--page N]` — Cari dan urutkan file download\n"
         f"`{p}del <nama|all>` — Hapus file di folder download\n\n"
         "**Riwayat**\n"
@@ -271,12 +282,17 @@ async def _upload_with_split(
     event: Any,
     reporter: ProgressReporter,
     target_path: Path,
+    selected_files: list[Path] | None = None,
 ) -> tuple[int, int]:
     """Proses split bila melebihi batas upload, lalu upload ke chat Telegram."""
     assert ctx.queue is not None
     assert task.temp_dir is not None
 
-    total_size = get_entry_size(target_path)
+    total_size = (
+        sum(get_entry_size(path) for path in selected_files)
+        if selected_files is not None
+        else get_entry_size(target_path)
+    )
     ctx.queue.set_status(task, "proses")
     await reporter.update(
         ProgressSnapshot(stage="proses (siapkan upload)", filename=target_path.name, total=total_size),
@@ -288,9 +304,10 @@ async def _upload_with_split(
         upload_limit_mb=ctx.config.upload_limit_mb,
         temp_dir=task.temp_dir,
         cancel_event=task.cancel_event,
+        selected_files=selected_files,
     )
-    for p in upload_paths:
-        ctx.queue.track_partial_path(task, p)
+    if selected_files is None:
+        ctx.queue.track_partial_paths(task, upload_paths)
 
     ctx.queue.set_status(task, "upload")
     uploaded = await upload_files(
@@ -437,18 +454,44 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
     if not await _ensure_space_or_reply(event, ctx):
         return
 
+    is_magnet = uri.lower().startswith("magnet:")
+
     async def _runner(task: TaskRecord) -> str:
         reporter = _make_reporter(task, event)
         assert ctx.mirror is not None
+        download_dir = ctx.config.download_dir
+        selected_paths: list[Path] = []
+        if is_magnet:
+            download_dir = download_dir.resolve() / f"mirror-{task.id}"
+            download_dir.mkdir(exist_ok=False)
+            ctx.queue.track_partial_path(task, download_dir)
+
+        async def _choose_files(files: list[TorrentFile]) -> set[int]:
+            choice = asyncio.get_running_loop().create_future()
+            selection = MagnetSelection(files, download_dir, choice, task.cancel_event)
+            ctx.queue.set_status(task, "pilih")
+            task.snapshot = ProgressSnapshot(stage="pilih file", filename="Magnet")
+            ctx.magnet_selections[task.id] = selection
+            try:
+                await safe_edit(event, _format_magnet_files(task.id, selection, 1, ctx.config.cmd_prefix))
+                indices = await selection.choice
+            finally:
+                ctx.magnet_selections.pop(task.id, None)
+
+            selected_paths.extend(item.path for item in files if item.index in indices)
+            ctx.queue.set_status(task, "download")
+            return indices
+
         out_path = await download_via_aria2(
             ctx.mirror,
             uri=uri or None,
             torrent_bytes=torrent_bytes,
-            download_dir=ctx.config.download_dir,
+            download_dir=download_dir,
             reporter=reporter,
             cancel_event=task.cancel_event,
             register_cancel_hook=task.cancel_hooks.append,
-            track_path=lambda p: ctx.queue.track_partial_path(task, p),
+            track_path=None if is_magnet else lambda p: ctx.queue.track_partial_path(task, p),
+            choose_files=_choose_files if is_magnet else None,
         )
         ctx.queue.track_partial_path(task, out_path)
         parts_count, size_bytes = await _upload_with_split(
@@ -457,11 +500,15 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
             event=event,
             reporter=reporter,
             target_path=out_path,
+            selected_files=selected_paths if is_magnet else None,
         )
-        part_note = f" ({parts_count} bagian)" if parts_count > 1 else ""
+        part_note = f" ({parts_count} kiriman)" if parts_count > 1 else ""
         deleted_note = " (file lokal dihapus)" if ctx.config.auto_delete else ""
+        name = out_path.name
+        if selected_paths:
+            name = selected_paths[0].name if len(selected_paths) == 1 else f"{len(selected_paths)} file magnet"
         return (
-            f"Selesai `{task.id}`: `{out_path.name}` "
+            f"Selesai `{task.id}`: `{name}` "
             f"({format_bytes(size_bytes)}){part_note}{deleted_note}"
         )
 
@@ -473,6 +520,91 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
     )
     await safe_edit(event, f"Tugas `{task.id}` (`mirror`) masuk antrian...")
     return task
+
+
+def _format_magnet_files(task_id: str, selection: MagnetSelection, page: int, prefix: str) -> str:
+    page_count = (len(selection.files) + FILE_PAGE_SIZE - 1) // FILE_PAGE_SIZE
+    if not 1 <= page <= page_count:
+        return f"Halaman di luar rentang. Pilih halaman 1–{page_count}."
+
+    start = (page - 1) * FILE_PAGE_SIZE
+    lines = [f"**File magnet `{task_id}`** · Halaman {page}/{page_count} · {len(selection.files)} file"]
+    for item in selection.files[start : start + FILE_PAGE_SIZE]:
+        name = " ".join(item.path.relative_to(selection.download_dir).as_posix().split())
+        lines.append(f"• `{item.index}`. {name[:140]} — `{format_bytes(item.size, iec_units=True)}`")
+    lines.append(f"\nPilih file dengan `{prefix}select {task_id} <nomor|all>` (contoh `1,3-5`).")
+    if page < page_count:
+        lines.append(f"Halaman berikutnya `{prefix}files {task_id} {page + 1}`.")
+    return "\n".join(lines)
+
+
+async def handle_files(event: Any, args: str, ctx: AppContext) -> None:
+    parts = args.split()
+    try:
+        if not 1 <= len(parts) <= 2:
+            raise ValueError
+        page = int(parts[1]) if len(parts) == 2 else 1
+    except ValueError:
+        await safe_edit(event, f"Gunakan `{ctx.config.cmd_prefix}files <id> [halaman]`.")
+        return
+
+    task_id = parts[0].lower()
+    selection = ctx.magnet_selections.get(task_id)
+    if selection is None or selection.choice.done() or selection.cancel_event.is_set():
+        await safe_edit(event, "Tugas magnet ini tidak sedang menunggu pilihan file.")
+        return
+    await safe_edit(event, _format_magnet_files(task_id, selection, page, ctx.config.cmd_prefix))
+
+
+def _parse_magnet_selection(raw: str, files: list[TorrentFile]) -> set[int]:
+    available = {item.index for item in files}
+    if raw.lower() == "all":
+        return available
+
+    selected: set[int] = set()
+    for part in raw.split(","):
+        match = re.fullmatch(r"([1-9][0-9]*)(?:\s*-\s*([1-9][0-9]*))?", part.strip())
+        if match is None:
+            raise ValueError
+        first = int(match[1])
+        last = int(match[2]) if match[2] is not None else first
+        if first not in available or last not in available or not 0 <= last - first < len(available):
+            raise ValueError
+        selected.update(range(first, last + 1))
+    if not selected.issubset(available):
+        raise ValueError
+    return selected
+
+
+async def handle_select(event: Any, args: str, ctx: AppContext) -> None:
+    parts = args.split(maxsplit=1)
+    if len(parts) != 2:
+        await safe_edit(event, f"Gunakan `{ctx.config.cmd_prefix}select <id> <1,3-5|all>`.")
+        return
+    task_id, raw = parts
+    selection = ctx.magnet_selections.get(task_id.lower())
+    if selection is None or selection.choice.done() or selection.cancel_event.is_set():
+        await safe_edit(event, "Tugas magnet ini tidak sedang menunggu pilihan file.")
+        return
+
+    try:
+        indices = _parse_magnet_selection(raw, selection.files)
+    except ValueError:
+        await safe_edit(event, "Pilih nomor file yang terdaftar, misalnya `1,3-5`, atau `all`.")
+        return
+
+    required = sum(item.size for item in selection.files if item.index in indices)
+    enough, free = check_min_free_space(selection.download_dir, ctx.config.min_free_gb)
+    if not enough or required > free:
+        await safe_edit(
+            event,
+            f"Ruang tidak cukup. Pilihan berukuran `{format_bytes(required)}` "
+            f"dan sisa ruang `{format_bytes(free)}`.",
+        )
+        return
+
+    selection.choice.set_result(indices)
+    await safe_edit(event, f"Tugas `{task_id.lower()}` akan mengunduh {len(indices)} file yang dipilih.")
 
 
 async def handle_ls(event: Any, args: str, ctx: AppContext) -> None:
@@ -1134,6 +1266,12 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         return True
     if cmd == "mirror":
         await handle_mirror(event, args, ctx)
+        return True
+    if cmd == "files":
+        await handle_files(event, args, ctx)
+        return True
+    if cmd == "select":
+        await handle_select(event, args, ctx)
         return True
     if cmd == "ls":
         await handle_ls(event, args, ctx)

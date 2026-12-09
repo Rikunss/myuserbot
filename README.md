@@ -48,7 +48,8 @@ Userbot Telegram pribadi berbasis Python `asyncio` + Telethon yang berjalan 24/7
 2. Kirim `.mirror <direct_link_file_3GB>`:
    - `aria2c` otomatis berjalan lokal (`127.0.0.1:6800`) dengan `--file-allocation=none`.
    - File terdownload ke SD card, dipecah menjadi `.part001`, `.part002` di `~/.userbot/tmp/<id>` jika > `UPLOAD_LIMIT_MB`, lalu ter-upload ke Telegram.
-3. Kirim `.mirror <magnet_link>` atau reply pesan file `.torrent` dengan `.mirror` → file terdownload tanpa seeding setelah selesai (`--seed-time=0`).
+3. Kirim `.mirror <magnet_link>` dan tunggu daftar file bernomor. Lihat halaman berikutnya dengan `.files <id> 2`. Pilih file dengan `.select <id> 1,3-5` atau gunakan `.select <id> all` untuk semua file. aria2 mulai mengunduh setelah pilihan diterima. Gunakan `.cancel <id>` untuk membatalkan saat menunggu pilihan. Jika `AUTO_DELETE=false`, hasil disimpan di `DOWNLOAD_DIR/mirror-<id>`.
+   - Balas pesan berisi file `.torrent` dengan `.mirror` untuk mengunduhnya. Torrent berhenti seeding setelah selesai (`--seed-time=0`).
 4. Uji penyimpanan:
    - Kirim `.ls` → daftar file di `DOWNLOAD_DIR` beserta ukuran dan sisa ruang tampil.
    - Kirim `.del <nama_file>` atau `.del all` → file terhapus (path traversal seperti `../` ditolak).

@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -240,6 +240,104 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(final_file.exists())
             finally:
                 await queue.stop()
+
+    async def test_mirror_waits_for_selection_and_uploads_only_chosen_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config.load(environ={
+                "API_ID": "123",
+                "API_HASH": "hash",
+                "DATA_DIR": str(root / "data"),
+                "DOWNLOAD_DIR": str(root / "dl"),
+                "MIN_FREE_GB": "0",
+            })
+            queue = TaskQueue(cfg.db_path, cfg.temp_dir, max_concurrent=1)
+            await queue.start()
+            mirror = Aria2Client(port=6800, secret="test", download_dir=cfg.download_dir)
+            mirror.ensure_daemon = AsyncMock(return_value=True)
+            mirror.add_uri = AsyncMock(return_value="metadata")
+            mirror.force_remove = AsyncMock()
+            metadata = {"status": "complete", "followedBy": ["payload"]}
+            files = [
+                {"index": str(index), "path": f"archive/file-{index:02}.bin", "length": "4"}
+                for index in range(1, 13)
+            ]
+            paused = {"status": "paused", "files": files}
+            mirror.tell_status = AsyncMock(side_effect=[metadata, paused, {"status": "complete"}])
+            client = FakeClient()
+            ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic(), client=client,
+                             queue=queue, mirror=mirror)
+            magnet = FakeEvent(42, ".mirror magnet:?xt=urn:btih:" + "0" * 40)
+            listed = asyncio.Event()
+
+            async def _notify(text: str) -> None:
+                magnet.edits.append(text)
+                if "Halaman 1/2" in text:
+                    listed.set()
+
+            async def _rpc(method: str, _params: list) -> str:
+                if method == "aria2.unpause":
+                    destination = mirror.add_uri.await_args.args[1] / "archive"
+                    destination.mkdir()
+                    # Bagian bersama dari torrent dapat meninggalkan file tetangga.
+                    for index in (1, 2, 11, 12):
+                        (destination / f"file-{index:02}.bin").write_bytes(b"demo")
+                return "OK"
+
+            mirror.rpc_call = AsyncMock(side_effect=_rpc)
+            try:
+                with patch.object(magnet, "edit", side_effect=_notify):
+                    await dispatch_message(magnet, ctx)
+                    await asyncio.wait_for(listed.wait(), timeout=5)
+                    task, = queue.get_active_tasks()
+                    self.assertEqual(task.status, "pilih")
+                    self.assertEqual(mirror.add_uri.await_args.kwargs, {"pause_metadata": True})
+                    self.assertEqual(len(task.tracked_paths), 1)
+                    self.assertIn("file-01.bin", magnet.edits[-1])
+                    self.assertNotIn("file-11.bin", magnet.edits[-1])
+                    mirror.rpc_call.assert_not_awaited()
+                    self.assertEqual(client.sent, [])
+
+                    for command, expected in (
+                        (".ping", "Pong"),
+                        (".status", "pilih file"),
+                        (f".files {task.id} 2", "file-11.bin"),
+                        (f".select {task.id} 13", "nomor file yang terdaftar"),
+                    ):
+                        event = FakeEvent(42, command)
+                        self.assertTrue(await dispatch_message(event, ctx))
+                        self.assertIn(expected, event.edits[-1])
+                    mirror.rpc_call.assert_not_awaited()
+
+                    await dispatch_message(FakeEvent(42, f".select {task.id} 1,11-12"), ctx)
+                    await asyncio.wait_for(queue._queue.join(), timeout=5)
+
+                mirror.rpc_call.assert_has_awaits([
+                    call("aria2.changeOption", ["payload", {"select-file": "1,11,12"}]),
+                    call("aria2.unpause", ["payload"]),
+                ])
+                self.assertEqual([Path(item["file"]).name for item in client.sent],
+                                 ["file-01.bin", "file-11.bin", "file-12.bin"])
+                self.assertEqual(task.status, "selesai")
+                self.assertEqual(ctx.magnet_selections, {})
+
+                listed.clear()
+                mirror.tell_status.side_effect = [metadata, paused, paused]
+                mirror.rpc_call.reset_mock()
+                mirror.force_remove.reset_mock()
+                with patch.object(magnet, "edit", side_effect=_notify):
+                    await dispatch_message(magnet, ctx)
+                    await asyncio.wait_for(listed.wait(), timeout=5)
+                    pending, = queue.get_active_tasks()
+                    await dispatch_message(FakeEvent(42, f".cancel {pending.id}"), ctx)
+                    await asyncio.wait_for(queue._queue.join(), timeout=5)
+                self.assertEqual(pending.status, "dibatalkan")
+                self.assertFalse(pending.tracked_paths[0].exists())
+                self.assertEqual(ctx.magnet_selections, {})
+                mirror.force_remove.assert_awaited_with("payload")
+                mirror.rpc_call.assert_not_awaited()
+            finally:
+                await asyncio.wait_for(queue.stop(), timeout=5)
 
 
 if __name__ == "__main__":

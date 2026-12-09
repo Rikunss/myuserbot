@@ -110,12 +110,15 @@ async def prepare_upload_paths(
     upload_limit_mb: int,
     temp_dir: Path,
     cancel_event: asyncio.Event | None = None,
+    selected_files: list[Path] | None = None,
 ) -> tuple[list[Path], list[Path]]:
     """Siapkan daftar file untuk diupload (split jika perlu) dan daftar file asli yang bisa dihapus.
 
     Mengembalikan (upload_paths, original_paths_to_cleanup).
     """
-    if target_path.is_dir():
+    if selected_files is not None:
+        raw_files = selected_files
+    elif target_path.is_dir():
         raw_files = sorted(
             (p for p in target_path.rglob("*") if p.is_file() and not p.name.endswith(".aria2")),
             key=lambda p: str(p).lower(),
@@ -126,11 +129,11 @@ async def prepare_upload_paths(
     upload_paths: list[Path] = []
     originals_split: list[Path] = []
 
-    for fpath in raw_files:
+    for index, fpath in enumerate(raw_files, start=1):
         parts = await split_file(
             fpath,
             upload_limit_mb=upload_limit_mb,
-            output_dir=temp_dir,
+            output_dir=temp_dir / str(index) if len(raw_files) > 1 else temp_dir,
             cancel_event=cancel_event,
         )
         if parts != [fpath]:

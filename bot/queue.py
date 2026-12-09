@@ -18,7 +18,7 @@ from .progress import ProgressSnapshot, format_progress_message
 
 logger = logging.getLogger("userbot.queue")
 
-ACTIVE_STATUSES = {"antri", "download", "proses", "upload"}
+ACTIVE_STATUSES = {"antri", "download", "pilih", "proses", "upload"}
 TERMINAL_STATUSES = {"selesai", "gagal", "dibatalkan"}
 
 CancelHook = Callable[[], Awaitable[None]]
@@ -113,7 +113,8 @@ class TaskQueue:
         now = time.time()
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, temp_dir, partial_paths FROM tasks WHERE status IN ('antri', 'download', 'proses', 'upload')"
+                "SELECT id, temp_dir, partial_paths FROM tasks "
+                "WHERE status IN ('antri', 'download', 'pilih', 'proses', 'upload')"
             ).fetchall()
             for row in rows:
                 temp_dir_str = row["temp_dir"]
@@ -165,12 +166,12 @@ class TaskQueue:
 
     async def stop(self) -> None:
         """Hentikan seluruh worker antrian secara bersih."""
+        self._started = False
         for worker in self._workers:
             worker.cancel()
         if self._workers:
             await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
-        self._started = False
 
     def _save_task_state(self, task: TaskRecord) -> None:
         partials_json = json.dumps([str(p) for p in task.tracked_paths])
@@ -278,6 +279,13 @@ class TaskQueue:
             task.tracked_paths.append(path)
             self._save_task_state(task)
 
+    def track_partial_paths(self, task: TaskRecord, paths: list[Path]) -> None:
+        """Catat sekumpulan path dalam satu penulisan SQLite."""
+        tracked = list(dict.fromkeys([*task.tracked_paths, *paths]))
+        if len(tracked) != len(task.tracked_paths):
+            task.tracked_paths = tracked
+            self._save_task_state(task)
+
     def set_status(self, task: TaskRecord, status: str, error: str | None = None) -> None:
         """Perbarui status tugas di memori dan SQLite."""
         task.status = status
@@ -359,6 +367,8 @@ class TaskQueue:
                 except asyncio.CancelledError:
                     self.set_status(task, "dibatalkan")
                     self._cleanup_task_files(task)
+                    if not self._started:
+                        raise
                     if on_finish is not None:
                         await on_finish(f"Tugas `{task.id}` dibatalkan dan file parsial dihapus.")
                 except Exception as exc:
