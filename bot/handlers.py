@@ -55,7 +55,10 @@ from .ytdl import (
 
 try:
     from telethon.errors import FloodWaitError, MessageNotModifiedError
+    from telethon.tl.types import InputMediaPhotoExternal
 except ImportError:  # pragma: no cover - fallback saat test tanpa telethon
+    InputMediaPhotoExternal = None
+
     class FloodWaitError(Exception):
         def __init__(self, seconds: int = 1) -> None:
             self.seconds = seconds
@@ -137,7 +140,7 @@ def build_help_text(prefix: str) -> str:
         f"  Contoh: `{p}yt https://youtu.be/xxxx 480`\n"
         f"`{p}ytaudio <url> [mp3]` — Download audio saja (default m4a/opus, tambah `mp3` untuk konversi)\n"
         f"  Contoh: `{p}ytaudio https://youtu.be/xxxx mp3`\n"
-        f"`{p}info <url>` — Lihat judul, durasi, dan resolusi video\n"
+        f"`{p}info <url>` — Lihat thumbnail, judul, durasi, dan resolusi video\n"
         f"`{p}cookie <nama=nilai>` — Perbarui cookie YouTube dari Saved Messages\n"
         f"`{p}batch` — Antrikan hingga {MAX_BATCH_URLS} URL, satu URL per baris\n"
         f"`{p}status` — Lihat daftar tugas aktif dan antrian\n"
@@ -571,8 +574,25 @@ def _is_http_url(url: str) -> bool:
         return False
 
 
+def _thumbnail_url(metadata: dict) -> str | None:
+    candidates = [metadata.get("thumbnail")]
+    thumbnails = metadata.get("thumbnails")
+    if isinstance(thumbnails, list):
+        candidates.extend(item.get("url") for item in reversed(thumbnails) if isinstance(item, dict))
+
+    first_url = None
+    for url in candidates:
+        if not isinstance(url, str) or not _is_http_url(url):
+            continue
+        if urlparse(url).path.lower().endswith((".jpg", ".jpeg", ".png")):
+            return url
+        if first_url is None:
+            first_url = url
+    return first_url
+
+
 async def handle_info(event: Any, args: str, ctx: AppContext) -> None:
-    """Tampilkan metadata satu media tanpa mengunduhnya."""
+    """Tampilkan metadata dan thumbnail satu media."""
     url = args.strip()
     if not _is_http_url(url):
         await safe_edit(event, f"Pemakaian: `{ctx.config.cmd_prefix}info <url>` (HTTP/HTTPS)")
@@ -592,11 +612,18 @@ async def handle_info(event: Any, args: str, ctx: AppContext) -> None:
     seconds = media_duration(metadata)
     duration = format_duration(seconds) if seconds is not None else "tidak terdeteksi"
     heights = ", ".join(f"{height}p" for height in available_video_heights(metadata))
-    await safe_edit(
-        event,
+    text = (
         f"**Info Media**\nJudul: `{title}`\nDurasi: `{duration}`\n"
-        f"Resolusi video: `{heights or 'tidak terdeteksi'}`",
+        f"Resolusi video: `{heights or 'tidak terdeteksi'}`"
     )
+    edited = await safe_edit(event, text)
+    thumbnail = _thumbnail_url(metadata)
+    if thumbnail is not None and InputMediaPhotoExternal is not None:
+        try:
+            # Telegram mengambil gambar dari URL metadata sebagai foto balasan.
+            await event.reply("" if edited else text, file=InputMediaPhotoExternal(thumbnail))
+        except Exception as exc:
+            logger.warning("Gagal menampilkan thumbnail di Telegram (%s).", type(exc).__name__)
 
 
 async def _read_cookie_reply(event: Any) -> str | None:

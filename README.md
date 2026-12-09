@@ -126,7 +126,7 @@ Salin URL `https://xxxx.trycloudflare.com` ke `PUBLIC_BASE_URL` di `.env`, lalu 
 - `.ls [kata kunci] [--sort name|size|date] [--page N]` menampilkan 10 file atau folder per halaman. Pencarian nama mengabaikan huruf besar dan kecil. Urutan bawaan berdasarkan nama, `size` menampilkan yang terbesar dulu, dan `date` yang terakhir diubah. Misalnya, `.ls film --sort size --page 2` membuka halaman kedua hasil pencarian `film`.
 - `.link <url|nama file> [--ttl durasi]` membuat direct link dengan masa berlaku seperti `30m`, `2h`, atau `1d`. Pakai `.link "video liburan.mp4" --ttl 2h` untuk file lokal, atau balas pesan berisi `.torrent` dengan `.link --ttl 1d`. Masa berlaku bawaan mengikuti `LINK_TTL_HOURS`.
 - `.links [halaman]` menampilkan direct link aktif, ID, dan masa berlakunya. Pakai `.unlink <id>` dengan ID dari daftar untuk mencabut akses melalui link itu.
-- `.info <url>` memeriksa judul, durasi, dan resolusi video yang tersedia tanpa mengunduh file media. Pakai URL satu video, misalnya `.info https://youtu.be/aqz-KE-bpKQ`.
+- `.info <url>` menampilkan judul, durasi, dan resolusi video sebelum unduhan. Thumbnail tampil sebagai foto balasan jika gambar dari sumber bisa dibaca Telegram. Pakai URL satu video, misalnya `.info https://youtu.be/aqz-KE-bpKQ`.
 - `.batch` memasukkan beberapa URL ke antrean. Kirim satu URL per baris, maksimal 10 baris selain baris kosong. URL duplikat dan yang tidak valid dilewati. URL YouTube diproses lewat yt-dlp, sedangkan HTTP(S) lain dan magnet lewat aria2. Tiap tugas punya ID dan progres sendiri serta bisa dikelola dengan `.status`, `.cancel`, dan `.retry`.
 
 Kirim contoh berikut dalam satu pesan Telegram.

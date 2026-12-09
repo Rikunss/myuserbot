@@ -135,16 +135,22 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
             )
             ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic())
             url = "https://youtu.be/demo"
+            thumbnail = "https://i.ytimg.com/vi/demo/hqdefault.jpg?size=large"
+            photo = object()
             event = FakeEvent(sender_id=42, raw_text=f".info {url}")
             outsider = FakeEvent(sender_id=7, raw_text=f".info {url}")
             metadata = {
                 "title": "Video demo",
                 "duration": 125.3,
                 "formats": [{"height": 720}, {"height": 360}],
+                "thumbnail": "https://i.ytimg.com/vi_webp/demo/hqdefault.webp",
+                "thumbnails": [{"url": thumbnail}],
             }
             with (
                 patch("bot.handlers.inspect_metadata", return_value=metadata) as inspect,
                 patch("bot.handlers.download_media") as download,
+                patch("bot.handlers.InputMediaPhotoExternal", return_value=photo) as make_photo,
+                patch.object(event, "reply", new_callable=AsyncMock) as reply,
             ):
                 self.assertTrue(await dispatch_message(event, ctx))
                 self.assertFalse(await dispatch_message(outsider, ctx))
@@ -155,6 +161,14 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(rejected.edits)
                 inspect.assert_awaited_once_with(url, cookies_file=cookies_file)
                 download.assert_not_called()
+                make_photo.assert_called_once_with(thumbnail)
+                reply.assert_awaited_once_with("", file=photo)
+
+                text = event.edits[-1]
+                reply.side_effect = RuntimeError("Telegram gagal mengambil gambar")
+                with self.assertLogs("userbot.handlers", level="WARNING"):
+                    self.assertTrue(await dispatch_message(event, ctx))
+                self.assertEqual(event.edits[-1], text)
 
             for expected in ("Video demo", "2m 5d", "360p", "720p"):
                 self.assertIn(expected, event.edits[-1])
