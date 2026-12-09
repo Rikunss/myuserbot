@@ -274,5 +274,111 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
             invalid.edit.assert_not_awaited()
 
 
+
+class ProfileTests(unittest.IsolatedAsyncioTestCase):
+    class User(SimpleNamespace):
+        first_name = None
+        last_name = None
+        username = None
+        usernames = None
+        deleted = False
+        bot = False
+        verified = False
+
+    class Photo:
+        pass
+
+    class RPCError(Exception):
+        pass
+
+    def setUp(self) -> None:
+        self.me = self.User(id=43, first_name="Signed-in", last_name="Account", username="account")
+        self.full = SimpleNamespace(about=None, profile_photo=None, fallback_photo=None)
+        self.client = AsyncMock(return_value=SimpleNamespace(full_user=self.full, users=[]))
+        self.client.get_me = AsyncMock(return_value=self.me)
+        self.request = Mock(side_effect=lambda user: user)
+        telegram = patch.dict(sys.modules, {
+            "telethon": SimpleNamespace(),
+            "telethon.errors": SimpleNamespace(RPCError=self.RPCError),
+            "telethon.tl.functions.users": SimpleNamespace(GetFullUserRequest=self.request),
+            "telethon.tl.types": SimpleNamespace(Photo=self.Photo, User=self.User),
+        })
+        telegram.start()
+        self.addCleanup(telegram.stop)
+        config = Config.load(environ={"API_ID": "123", "API_HASH": "test"})
+        self.ctx = AppContext(config=config, owner_id=42, self_id=43, started_at=time.monotonic(), client=self.client)
+
+    async def test_profile_uses_the_signed_in_account(self) -> None:
+        event = FakeEvent(sender_id=42, raw_text=".profile")
+        event.reply = AsyncMock()
+        self.full.about = "Hello <world>"
+        self.full.profile_photo = self.Photo()
+
+        self.assertTrue(await dispatch_message(event, self.ctx))
+        self.client.get_me.assert_awaited_once()
+        self.request.assert_called_once_with(self.me)
+        self.client.assert_awaited_once_with(self.me)
+        event.reply.assert_awaited_once()
+        text = event.reply.await_args.args[0]
+        self.assertIn("Signed-in Account", text)
+        self.assertIn("@account", text)
+        self.assertIn("<code>43</code>", text)
+        self.assertIn("Hello &lt;world&gt;", text)
+        self.assertEqual(event.reply.await_args.kwargs, {"file": self.full.profile_photo, "parse_mode": "html"})
+
+    async def test_profile_replies_to_the_sender_and_falls_back_when_media_is_blocked(self) -> None:
+        sender = self.User(id=77, first_name="A&B", bot=True, usernames=[SimpleNamespace(active=True, username="demo")])
+        original = SimpleNamespace(
+            chat_id=-100, get_sender=AsyncMock(return_value=sender), reply=AsyncMock(side_effect=[self.RPCError(), None]),
+        )
+        event = FakeEvent(sender_id=42, raw_text=".profile")
+        event.is_reply = True
+        event.chat_id = -100
+        event.get_reply_message = AsyncMock(return_value=original)
+        event.reply = AsyncMock()
+        self.full.fallback_photo = self.Photo()
+
+        self.assertTrue(await dispatch_message(event, self.ctx))
+        self.client.get_me.assert_not_awaited()
+        self.client.assert_awaited_once_with(sender)
+        event.reply.assert_not_awaited()
+        first, second = original.reply.await_args_list
+        self.assertIs(first.kwargs["file"], self.full.fallback_photo)
+        self.assertEqual(second.kwargs, {"parse_mode": "html", "link_preview": False})
+        self.assertIn("A&amp;B", second.args[0])
+        self.assertIn("@demo", second.args[0])
+        self.assertIn("<code>77</code>", second.args[0])
+        self.assertIn("Bot", second.args[0])
+
+    async def test_profile_keeps_basic_details_in_the_command_chat(self) -> None:
+        sender = self.User(id=77, first_name="Example")
+        original = SimpleNamespace(chat_id=-200, get_sender=AsyncMock(return_value=sender), reply=AsyncMock())
+        event = FakeEvent(sender_id=42, raw_text=".profile")
+        event.is_reply = True
+        event.chat_id = -100
+        event.get_reply_message = AsyncMock(return_value=original)
+        event.reply = AsyncMock()
+        self.client.side_effect = self.RPCError()
+
+        self.assertTrue(await dispatch_message(event, self.ctx))
+        original.reply.assert_not_awaited()
+        event.reply.assert_awaited_once()
+        self.assertIn("Example", event.reply.await_args.args[0])
+
+    async def test_profile_ignores_non_owners_and_handles_unavailable_senders(self) -> None:
+        outsider = FakeEvent(sender_id=7, raw_text=".profile")
+        self.assertFalse(await dispatch_message(outsider, self.ctx))
+
+        for original in (None, SimpleNamespace(get_sender=AsyncMock(return_value=SimpleNamespace(title="Channel")))):
+            event = FakeEvent(sender_id=42, raw_text=".profile")
+            event.is_reply = True
+            event.get_reply_message = AsyncMock(return_value=original)
+            event.reply = AsyncMock()
+            self.assertTrue(await dispatch_message(event, self.ctx))
+            event.reply.assert_awaited_once_with("This message has no visible Telegram user profile.")
+        self.client.get_me.assert_not_awaited()
+        self.client.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

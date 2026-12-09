@@ -194,6 +194,7 @@ Use a named tunnel for 24/7 operation.
 
 ## Additional Commands
 
+- `.profile` shows the signed-in account. Reply to a person's message with `.profile` to see that sender's name, username, Telegram ID, and any available bio and profile photo.
 - `.sys` shows uptime, Python version and architecture, CPU and load average, combined storage usage, RAM and the bot's RSS, battery status and temperature where available, and the status of the task queue, aria2, and file server.
 - `.speedtest` measures latency, download speed (10 MB), and upload speed (2 MB) through Cloudflare Speedtest without extra dependencies.
 - `.logs [count]` shows up to 50 lines from the end of `DATA_DIR/userbot.log` (20 by default).

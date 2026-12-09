@@ -160,6 +160,7 @@ def _help_sections(prefix: str) -> dict[str, tuple[str, str]]:
             "System",
             f"`{p}help` — Browse available commands\n"
             f"`{p}menu` — Open Tasks, Files, Links, and System controls\n"
+            f"`{p}profile` — Show your Telegram profile or the sender of a replied-to message\n"
             f"`{p}ping` — Check bot responsiveness and message edit latency\n"
             f"`{p}sys` — Show system, storage, CPU, RAM, battery, and service information\n"
             f"`{p}speedtest` — Test internet latency, download speed, and upload speed\n"
@@ -1393,6 +1394,11 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
 
     if cmd == "help":
         await handle_help(event, ctx)
+        return True
+    if cmd == "profile":
+        from .profile import handle_profile
+
+        await handle_profile(event, ctx)
         return True
     if cmd == "ping":
         await handle_ping(event)
