@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import tempfile
 import time
@@ -93,6 +94,58 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ok_all)
             entries_after, _ = list_downloads(dl_dir)
             self.assertEqual(entries_after, [])
+
+    def test_list_downloads_filters_and_sorts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_dir = Path(tmp)
+            for name, size, modified in (
+                ("Film A.mp4", 3, 1_700_000_200),
+                ("film B.mkv", 9, 1_700_000_100),
+                ("Film C.mp4", 3, 1_700_000_200),
+                ("Film part.aria2", 20, 1_700_000_300),
+                ("musik.mp3", 15, 1_700_000_400),
+            ):
+                item = dl_dir / name
+                item.write_bytes(b"x" * size)
+                os.utime(item, (modified, modified))
+
+            by_size, _ = list_downloads(dl_dir, query="FILM", sort_by="size")
+            self.assertEqual(
+                by_size,
+                [("film B.mkv", 9, False), ("Film A.mp4", 3, False), ("Film C.mp4", 3, False)],
+            )
+
+            by_date, _ = list_downloads(dl_dir, query="fiLM", sort_by="date")
+            self.assertEqual([name for name, _, _ in by_date], ["Film A.mp4", "Film C.mp4", "film B.mkv"])
+
+    async def test_ls_dispatch_filters_sorts_and_paginates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dl_dir = tmp_path / "dl"
+            dl_dir.mkdir()
+            for size in range(1, 13):
+                (dl_dir / f"film-{size:02d}.mp4").write_bytes(b"x" * size)
+            (dl_dir / "musik.mp3").write_bytes(b"x" * 100)
+            cfg = Config.load(
+                environ={
+                    "API_ID": "123",
+                    "API_HASH": "hash",
+                    "DATA_DIR": str(tmp_path / "data"),
+                    "DOWNLOAD_DIR": str(dl_dir),
+                }
+            )
+            ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic())
+
+            page_two = FakeEvent(sender_id=42, raw_text=".ls FILM --sort size --page 2")
+            self.assertTrue(await dispatch_message(page_two, ctx))
+            result = page_two.edits[-1]
+            self.assertIn("Halaman 2/2", result)
+            names = [line.split("`")[1] for line in result.splitlines() if line.startswith("• ")]
+            self.assertEqual(names, ["film-02.mp4", "film-01.mp4"])
+
+            page_three = FakeEvent(sender_id=42, raw_text=".ls FILM --sort size --page 3")
+            self.assertTrue(await dispatch_message(page_three, ctx))
+            self.assertIn("Halaman di luar rentang", page_three.edits[-1])
 
     async def test_min_free_space_rejects_mirror_when_insufficient(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

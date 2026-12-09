@@ -77,6 +77,31 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
             time.sleep(0.02)
             self.assertIsNone(store.resolve_request(expired_entry.token, "film.mkv"))
 
+    def test_list_and_revoke_active_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            download_dir = root / "downloads"
+            download_dir.mkdir()
+            sample = download_dir / "video.mp4"
+            sample.write_bytes(b"video")
+            store = LinkStore(root / "state.db", download_dir)
+
+            with patch("bot.fileserver.time.time", return_value=1000.0) as clock:
+                older = store.create_link(sample, ttl_hours=24)
+                expired = store.create_link(sample, ttl_hours=1)
+                clock.return_value = 1001.0
+                newer = store.create_link(sample, ttl_hours=24)
+                clock.return_value = expired.expires_at
+
+                self.assertEqual(store.list_active(limit=3), [newer, older])
+                self.assertEqual(store.list_active(limit=1, offset=1), [older])
+                self.assertFalse(store.revoke(expired.token))
+                self.assertFalse(store.revoke(newer.token[:-1]))
+                self.assertTrue(store.revoke(newer.token))
+                self.assertFalse(store.revoke(newer.token))
+                self.assertIsNone(store.resolve_request(newer.token, sample.name))
+                self.assertEqual(store.resolve_request(older.token, sample.name), sample.resolve())
+
     async def test_link_handler_existing_and_remote(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -84,6 +109,8 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
             dl_dir.mkdir()
             existing = dl_dir / "arsip.zip"
             existing.write_bytes(b"zipdata")
+            quoted = dl_dir / "arsip lama.zip"
+            quoted.write_bytes(b"zipdata")
             downloaded = dl_dir / "remote.iso"
             downloaded.write_bytes(b"isodata")
 
@@ -125,14 +152,44 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("/arsip.zip", evt1.edits[-1])
                 self.assertIn("12 jam", evt1.edits[-1])
 
-                # 2. Download remote lalu buat link tanpa upload
-                evt2 = FakeEvent(sender_id=42, raw_text=".link https://example.com/remote.iso")
-                with patch("bot.handlers.download_via_aria2", AsyncMock(return_value=downloaded)):
+                # Nama file dengan spasi, TTL per link, dan pencabutan melalui perintah.
+                custom = FakeEvent(sender_id=42, raw_text='.link "arsip lama.zip" --ttl 30m')
+                before = time.time()
+                await dispatch_message(custom, ctx)
+                after = time.time()
+                self.assertIn("/arsip%20lama.zip", custom.edits[-1])
+                active_links = store.list_active(limit=5)
+                entry = next(link for link in active_links if link.filename == quoted.name)
+                self.assertGreaterEqual(entry.expires_at, before + 1800)
+                self.assertLessEqual(entry.expires_at, after + 1800)
+
+                invalid = FakeEvent(sender_id=42, raw_text=".link arsip.zip --ttl 0h")
+                await dispatch_message(invalid, ctx)
+                self.assertIn("ttl", invalid.edits[-1].lower())
+                self.assertEqual(store.list_active(limit=5), active_links)
+
+                links = FakeEvent(sender_id=42, raw_text=".links")
+                self.assertTrue(await dispatch_message(links, ctx))
+                self.assertIn(entry.token, links.edits[-1])
+                unlink = FakeEvent(sender_id=42, raw_text=f".unlink {entry.token}")
+                self.assertTrue(await dispatch_message(unlink, ctx))
+                self.assertIsNone(store.resolve_request(entry.token, quoted.name))
+
+                # Download remote lalu buat link dengan TTL khusus.
+                evt2 = FakeEvent(sender_id=42, raw_text=".link https://example.com/remote.iso --ttl 2h")
+                aria2_download = AsyncMock(return_value=downloaded)
+                before = time.time()
+                with patch("bot.handlers.download_via_aria2", aria2_download):
                     await dispatch_message(evt2, ctx)
                     await asyncio.sleep(0.1)
+                after = time.time()
 
                 self.assertTrue(any("https://dl.example.com/" in e and "/remote.iso" in e for e in evt2.edits))
+                self.assertEqual(aria2_download.await_args.kwargs["uri"], "https://example.com/remote.iso")
                 self.assertTrue(downloaded.exists())
+                entry = next(link for link in store.list_active(limit=5) if link.filename == downloaded.name)
+                self.assertGreaterEqual(entry.expires_at, before + 7200)
+                self.assertLessEqual(entry.expires_at, after + 7200)
             finally:
                 await queue.stop()
 

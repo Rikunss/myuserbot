@@ -31,6 +31,7 @@ class TaskRecord:
     id: str
     kind: str
     source: str
+    retry_cmd: str | None = None
     status: str = "antri"
     temp_dir: Path | None = None
     snapshot: ProgressSnapshot | None = None
@@ -54,10 +55,13 @@ class TaskQueue:
         temp_root: Path,
         *,
         max_concurrent: int = 2,
+        history_keep_days: int = 30,
     ) -> None:
         self.db_path = db_path
         self.temp_root = temp_root
         self.max_concurrent = max(1, max_concurrent)
+        self.history_keep_days = max(0, history_keep_days)
+        self._last_prune_at = 0.0
         self._queue: asyncio.Queue[tuple[TaskRecord, TaskRunner, Callable[[str], Awaitable[None]] | None]] = (
             asyncio.Queue()
         )
@@ -88,6 +92,7 @@ class TaskQueue:
                     status TEXT NOT NULL,
                     temp_dir TEXT,
                     partial_paths TEXT,
+                    retry_cmd TEXT,
                     error TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
@@ -97,6 +102,8 @@ class TaskQueue:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
             if "partial_paths" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN partial_paths TEXT")
+            if "retry_cmd" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN retry_cmd TEXT")
             conn.commit()
 
     def recover_interrupted(self) -> int:
@@ -143,8 +150,12 @@ class TaskQueue:
         return cleaned
 
     async def start(self) -> int:
-        """Pulihkan sisa restart lalu nyalakan worker antrian."""
+        """Pulihkan sisa restart, bersihkan riwayat lama, lalu nyalakan worker antrian."""
         recovered = self.recover_interrupted()
+        self._last_prune_at = time.time()
+        pruned = self.prune_history(self.history_keep_days)
+        if pruned:
+            logger.info("Menghapus %d baris riwayat tugas yang lebih tua dari %d hari.", pruned, self.history_keep_days)
         if not self._started:
             self._started = True
             for idx in range(self.max_concurrent):
@@ -166,12 +177,16 @@ class TaskQueue:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO tasks (id, kind, source, status, temp_dir, partial_paths, error, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO tasks (
+                    id, kind, source, status, temp_dir, partial_paths, retry_cmd, error,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
                     temp_dir = excluded.temp_dir,
                     partial_paths = excluded.partial_paths,
+                    retry_cmd = excluded.retry_cmd,
                     error = excluded.error,
                     updated_at = excluded.updated_at
                 """,
@@ -182,12 +197,80 @@ class TaskQueue:
                     task.status,
                     str(task.temp_dir) if task.temp_dir else None,
                     partials_json,
+                    task.retry_cmd,
                     task.error,
                     task.created_at,
                     time.time(),
                 ),
             )
             conn.commit()
+
+    def list_history(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Ambil N baris riwayat tugas terbaru dari tabel tasks."""
+        self.init_db()
+        count = max(1, min(50, limit))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, kind, source, status, error, retry_cmd, created_at, updated_at
+                FROM tasks
+                ORDER BY created_at DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (count,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_task_row(self, task_id: str) -> dict[str, Any] | None:
+        """Cari satu baris tugas berdasarkan ID (termasuk tugas dari sesi lama)."""
+        self.init_db()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, kind, source, status, error, retry_cmd, created_at, updated_at
+                FROM tasks WHERE id = ?
+                """,
+                (task_id.strip().lower(),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def prune_history(self, keep_days: int | None = None) -> int:
+        """Hapus baris tugas yang sudah selesai dan lebih tua dari keep_days.
+
+        Nilai <= 0 berarti pertahankan semua riwayat. Tugas yang masih berjalan
+        tidak pernah dihapus.
+        """
+        days = self.history_keep_days if keep_days is None else keep_days
+        if days <= 0:
+            return 0
+        self.init_db()
+        cutoff = time.time() - (days * 86400.0)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM tasks
+                WHERE status IN ('selesai', 'gagal', 'dibatalkan') AND updated_at < ?
+                """,
+                (cutoff,),
+            )
+            conn.commit()
+            return max(0, cur.rowcount)
+
+    def _maybe_prune_history(self) -> None:
+        """Jalankan pembersihan riwayat paling sering sekali per jam."""
+        if self.history_keep_days <= 0:
+            return
+        now = time.time()
+        if now - self._last_prune_at < 3600.0:
+            return
+        self._last_prune_at = now
+        try:
+            pruned = self.prune_history(self.history_keep_days)
+        except sqlite3.Error:
+            logger.exception("Gagal membersihkan riwayat tugas.")
+            return
+        if pruned:
+            logger.info("Menghapus %d baris riwayat tugas lama.", pruned)
 
     def track_partial_path(self, task: TaskRecord, path: Path) -> None:
         """Catat path parsial di memori dan SQLite untuk dibersihkan bila cancel/restart."""
@@ -221,6 +304,7 @@ class TaskQueue:
         runner: TaskRunner,
         *,
         on_finish: Callable[[str], Awaitable[None]] | None = None,
+        retry_cmd: str | None = None,
     ) -> TaskRecord:
         """Tambahkan tugas baru ke antrian dan kembalikan TaskRecord."""
         task_id = uuid.uuid4().hex[:6]
@@ -233,12 +317,17 @@ class TaskQueue:
             id=task_id,
             kind=kind,
             source=source,
+            retry_cmd=retry_cmd,
             status="antri",
             temp_dir=task_temp,
             snapshot=ProgressSnapshot(stage="antri", filename=source[:60]),
         )
+        try:
+            self._save_task_state(task)
+        except (OSError, sqlite3.Error):
+            self._cleanup_task_files(task)
+            raise
         self._tasks[task_id] = task
-        self._save_task_state(task)
         self._queue.put_nowait((task, runner, on_finish))
         return task
 
@@ -282,6 +371,7 @@ class TaskQueue:
                     task.asyncio_task = None
             finally:
                 self._queue.task_done()
+                self._maybe_prune_history()
 
     async def cancel(self, task_id: str) -> tuple[bool, str]:
         """Batalkan tugas berdasarkan ID, hentikan subprocess, dan hapus file parsial."""

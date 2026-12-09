@@ -121,6 +121,19 @@ class Config:
     log_level: str
     aria2_rpc_port: int
     aria2_rpc_secret: str
+    history_keep_days: int
+    ytdlp_cookies_file: Path | None = None
+
+    @property
+    def managed_youtube_cookies_file(self) -> Path:
+        """Lokasi file cookie yang disimpan lewat perintah .cookie."""
+        return self.data_dir / "youtube-cookies.txt"
+
+    @property
+    def active_ytdlp_cookies_file(self) -> Path | None:
+        """Pakai file dari .cookie jika tersedia, lalu path dari .env."""
+        managed_file = self.managed_youtube_cookies_file
+        return managed_file if managed_file.is_file() else self.ytdlp_cookies_file
 
     @property
     def temp_dir(self) -> Path:
@@ -178,6 +191,8 @@ class Config:
 
         download_dir = Path(download_raw).expanduser()
         data_dir = Path(data_raw).expanduser()
+        cookies_raw = (env.get("YTDLP_COOKIES_FILE") or "").strip()
+        ytdlp_cookies_file = Path(cookies_raw).expanduser() if cookies_raw else None
 
         max_concurrent = _parse_int(env.get("MAX_CONCURRENT"), 2, "MAX_CONCURRENT", min_value=1)
         upload_limit_mb = _parse_int(
@@ -203,6 +218,9 @@ class Config:
             env.get("ARIA2_RPC_PORT"), 6800, "ARIA2_RPC_PORT", min_value=1, max_value=65535
         )
         aria2_rpc_secret = (env.get("ARIA2_RPC_SECRET") or "").strip()
+        history_keep_days = _parse_int(
+            env.get("HISTORY_KEEP_DAYS"), 30, "HISTORY_KEEP_DAYS", min_value=0
+        )
 
         return cls(
             api_id=api_id,
@@ -221,6 +239,8 @@ class Config:
             log_level=log_level,
             aria2_rpc_port=aria2_rpc_port,
             aria2_rpc_secret=aria2_rpc_secret,
+            history_keep_days=history_keep_days,
+            ytdlp_cookies_file=ytdlp_cookies_file,
         )
 
 

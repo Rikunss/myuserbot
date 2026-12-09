@@ -5,6 +5,7 @@
 *.session
 *.session-journal
 *.secret
+youtube-cookies.txt
 
 # Runtime data & logs
 .userbot/

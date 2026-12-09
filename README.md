@@ -112,8 +112,40 @@ Salin URL `https://xxxx.trycloudflare.com` ke `PUBLIC_BASE_URL` di `.env`, lalu 
    - Tunggu ~30 detik setelah HP menyala.
    - Kirim `.ping` dan `.sys` ke Saved Messages dari HP/PC lain → bot merespons normal dan siap berjalan 24/7.
 
-## Perintah Tambahan (`.sys`, `.speedtest`, `.logs`, `.restart`)
+## Perintah Tambahan (`.sys`, `.speedtest`, `.logs`, `.restart`, `.history`, `.retry`)
 - `.sys` — Menampilkan uptime, versi Python/arsitektur, CPU & load average, storage tergabung, RAM + Bot RSS, baterai (+ suhu bila Termux:API ada), dan status layanan (`tugas`, `aria2`, `FileServer`).
 - `.speedtest` — Mengukur latensi, download (10 MB), dan upload (2 MB) via Cloudflare Speedtest tanpa dependensi tambahan.
 - `.logs [jumlah]` — Membaca hingga 50 baris terakhir dari `DATA_DIR/userbot.log` (default 20 baris).
 - `.restart` — Menutup koneksi secara bersih lalu memulai ulang proses bot.
+- `.history [jumlah]` — Menampilkan riwayat tugas terbaru dari tabel `tasks` di `state.db` (id, jenis, status, waktu, sumber, dan pesan error bila gagal; default 10 baris).
+- `.retry <id>` — Menjalankan ulang tugas berstatus `gagal` atau `dibatalkan` memakai sumber yang tersimpan di kolom `retry_cmd`.
+- Pembersihan riwayat — Baris `tasks` yang sudah selesai (`selesai`/`gagal`/`dibatalkan`) dihapus otomatis setelah `HISTORY_KEEP_DAYS` hari (default 30, isi `0` untuk menyimpan semua). Pembersihan berjalan saat startup dan paling sering sekali per jam.
+
+## Pencarian file, direct link, dan unduhan
+
+- `.ls [kata kunci] [--sort name|size|date] [--page N]` menampilkan 10 file atau folder per halaman. Pencarian nama mengabaikan huruf besar dan kecil. Urutan bawaan berdasarkan nama, `size` menampilkan yang terbesar dulu, dan `date` yang terakhir diubah. Misalnya, `.ls film --sort size --page 2` membuka halaman kedua hasil pencarian `film`.
+- `.link <url|nama file> [--ttl durasi]` membuat direct link dengan masa berlaku seperti `30m`, `2h`, atau `1d`. Pakai `.link "video liburan.mp4" --ttl 2h` untuk file lokal, atau balas pesan berisi `.torrent` dengan `.link --ttl 1d`. Masa berlaku bawaan mengikuti `LINK_TTL_HOURS`.
+- `.links [halaman]` menampilkan direct link aktif, ID, dan masa berlakunya. Pakai `.unlink <id>` dengan ID dari daftar untuk mencabut akses melalui link itu.
+- `.info <url>` memeriksa judul, durasi, dan resolusi video yang tersedia tanpa mengunduh file media. Pakai URL satu video, misalnya `.info https://youtu.be/aqz-KE-bpKQ`.
+- `.batch` memasukkan beberapa URL ke antrean. Kirim satu URL per baris, maksimal 10 baris selain baris kosong. URL duplikat dan yang tidak valid dilewati. URL YouTube diproses lewat yt-dlp, sedangkan HTTP(S) lain dan magnet lewat aria2. Tiap tugas punya ID dan progres sendiri serta bisa dikelola dengan `.status`, `.cancel`, dan `.retry`.
+
+Kirim contoh berikut dalam satu pesan Telegram.
+
+```text
+.batch
+https://youtu.be/aqz-KE-bpKQ
+https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf
+```
+
+## Video YouTube khusus member
+
+Jalankan `.cookie` di Saved Messages milik akun Telegram yang menjalankan userbot. Pakai cookie akun YouTube yang berlangganan ke channel.
+
+- Untuk teks cookie, kirim `.cookie NAMA=nilai; LAIN=nilai`. Awalan `Cookie:` boleh disertakan.
+- Untuk file Netscape, unggah dokumen cookie ke Saved Messages lalu balas dokumen itu dengan `.cookie`. Ukuran file maksimal 64 KiB.
+
+Bot mengganti teks perintah dengan status penyimpanan dan menyimpan cookie di `DATA_DIR/youtube-cookies.txt`. Cookie baru dipakai pada permintaan berikutnya tanpa restart. Cek akses dengan `.info <url-video>`, lalu unduh dengan `.yt <url-video>` atau `.ytaudio <url-video>`. Cookie juga dipakai untuk URL YouTube dalam `.batch` dan `.link`, termasuk saat tugas dijalankan ulang dengan `.retry`.
+
+Jika sesi akun kedaluwarsa, kirim `.cookie` dengan cookie yang baru.
+
+`YTDLP_COOKIES_FILE` di `.env` tetap bisa menunjuk ke file Netscape lokal sebagai cadangan jika file dari `.cookie` belum tersedia. Simpan file lokal di luar `DOWNLOAD_DIR` dengan izin `600` dan mulai ulang proses bot dari Termux setelah mengubah lokasi di `.env`.

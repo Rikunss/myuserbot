@@ -62,3 +62,11 @@ Dokumen ini mencatat keputusan implementasi yang tidak dirinci secara eksplisit 
     Menggunakan `aiohttp` yang sudah ada (tanpa library tambahan/compile) ke endpoint publik `speed.cloudflare.com` (3x ping, 10 MB download, 2 MB upload) agar ringan di RAM dan hemat kuota.
 22. **`.restart` memakai `os.execv` setelah shutdown bersih**:
     Setelah seluruh koneksi (`Telethon`, `TaskQueue`, `FileServer`, `aria2`) ditutup bersih, proses di-replace dengan `os.execv` sehingga berfungsi baik saat dijalankan manual maupun di bawah `runit`.
+
+## Riwayat Tugas (`.history`, `.retry`, pruning)
+23. **Kolom `retry_cmd` menyimpan perintah ulang yang lengkap**:
+    Setiap tugas menyimpan argumen asli yang dibutuhkan untuk mengulang (mis. `url 480` untuk `.yt`, `url mp3` untuk `.ytaudio`, URL/magnet untuk `.mirror`, URL remote untuk `.link`) sehingga `.retry` dapat membangun ulang tugas lewat handler yang sama. Tugas dari reply `.torrent` tidak punya `retry_cmd` dan ditolak dengan pesan jelas. Migrasi memakai `ALTER TABLE ... ADD COLUMN retry_cmd`, sama seperti pola `partial_paths`.
+24. **`.history` membaca langsung tabel `tasks`**:
+    Riwayat diambil dengan `ORDER BY created_at DESC, updated_at DESC LIMIT n` (maks 50 baris) sehingga tetap tersedia setelah bot restart tanpa perlu memuat semua tugas ke memori.
+25. **Pembersihan riwayat berbasis `HISTORY_KEEP_DAYS`**:
+    `prune_history()` hanya menghapus baris berstatus terminal (`selesai`/`gagal`/`dibatalkan`) yang `updated_at`-nya lebih tua dari batas; tugas aktif tidak pernah terhapus. Pembersihan berjalan saat startup dan dijaga throttle 1 jam di worker agar SQLite tidak ditulis terus-menerus.

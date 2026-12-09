@@ -137,17 +137,34 @@ def resolve_safe_download_path(download_dir: Path, raw_name: str) -> Path | None
     return candidate
 
 
-def list_downloads(download_dir: Path) -> tuple[list[tuple[str, int, bool]], StorageInfo | None]:
-    """Daftar file/folder di download_dir beserta ukurannya."""
+def list_downloads(
+    download_dir: Path, *, query: str = "", sort_by: str = "name"
+) -> tuple[list[tuple[str, int, bool]], StorageInfo | None]:
+    """Cari file/folder dan urutkan berdasarkan nama, ukuran, atau waktu modifikasi."""
     info = get_storage_info(download_dir)
     if not download_dir.is_dir():
         return [], info
-    entries: list[tuple[str, int, bool]] = []
-    for item in sorted(download_dir.iterdir(), key=lambda p: p.name.lower()):
-        if item.name.endswith(".aria2"):
-            continue
-        is_dir = item.is_dir()
-        entries.append((item.name, get_entry_size(item), is_dir))
+
+    query = query.casefold()
+    items = sorted(
+        (
+            item for item in download_dir.iterdir()
+            if not item.name.endswith(".aria2") and query in item.name.casefold()
+        ),
+        key=lambda item: (item.name.lower(), item.name),
+    )
+    if sort_by == "date":
+        def modified_at(item: Path) -> float:
+            try:
+                return item.stat().st_mtime
+            except OSError:
+                return float("-inf")
+
+        items.sort(key=modified_at, reverse=True)
+
+    entries = [(item.name, get_entry_size(item), item.is_dir()) for item in items]
+    if sort_by == "size":
+        entries.sort(key=lambda entry: entry[1], reverse=True)
     return entries, info
 
 

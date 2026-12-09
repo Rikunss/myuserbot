@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import sys
 import tempfile
 import time
@@ -16,6 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from bot.config import Config
 from bot.handlers import AppContext, dispatch_message
+from bot.queue import TaskQueue
 from bot.speedtest import SpeedtestResult, bytes_per_sec_to_mbps
 from bot.storage import StorageInfo, read_log_tail, same_filesystem
 
@@ -104,6 +106,112 @@ class ExtrasTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ctx.restart_requested)
             self.assertTrue(stop_event.is_set())
             self.assertIn("Merestart", rst_evt.edits[-1])
+
+    async def test_history_retry_and_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dl_dir = tmp_path / "dl"
+            dl_dir.mkdir()
+            cfg = Config.load(
+                environ={
+                    "API_ID": "123",
+                    "API_HASH": "hash",
+                    "DATA_DIR": str(tmp_path / "data"),
+                    "DOWNLOAD_DIR": str(dl_dir),
+                    "HISTORY_KEEP_DAYS": "30",
+                }
+            )
+            self.assertEqual(cfg.history_keep_days, 30)
+
+            queue = TaskQueue(cfg.db_path, cfg.temp_dir, max_concurrent=1)
+            await queue.start()
+            ctx = AppContext(
+                config=cfg,
+                owner_id=42,
+                started_at=time.monotonic(),
+                queue=queue,
+            )
+
+            async def _bad_download(_url, **_kwargs):
+                raise RuntimeError("jaringan putus")
+
+            try:
+                with patch("bot.handlers.download_media", side_effect=_bad_download):
+                    yt_evt = FakeEvent(sender_id=42, raw_text=".yt https://youtu.be/abc 480")
+                    self.assertTrue(await dispatch_message(yt_evt, ctx))
+
+                    task_id = ""
+                    for _ in range(100):
+                        rows = queue.list_history(5)
+                        if rows and rows[0]["status"] == "gagal":
+                            task_id = rows[0]["id"]
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertTrue(task_id, "tugas gagal tidak tercatat di riwayat")
+                    self.assertEqual(
+                        queue.get_task_row(task_id)["retry_cmd"],
+                        "https://youtu.be/abc 480",
+                    )
+
+                    # .history menampilkan id, status, dan pesan error
+                    hist_evt = FakeEvent(sender_id=42, raw_text=".history")
+                    self.assertTrue(await dispatch_message(hist_evt, ctx))
+                    self.assertIn(task_id, hist_evt.edits[-1])
+                    self.assertIn("gagal", hist_evt.edits[-1])
+                    self.assertIn("jaringan putus", hist_evt.edits[-1])
+                    self.assertIn("retry", hist_evt.edits[-1])
+
+                    # .retry membuat tugas baru dengan sumber yang sama
+                    retry_evt = FakeEvent(sender_id=42, raw_text=f".retry {task_id}")
+                    self.assertTrue(await dispatch_message(retry_evt, ctx))
+                    self.assertIn("masuk antrian", retry_evt.edits[-1])
+
+                    rows: list[dict] = []
+                    for _ in range(100):
+                        rows = queue.list_history(5)
+                        if len(rows) >= 2:
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertEqual(len(rows), 2)
+                    self.assertNotEqual(rows[0]["id"], task_id)
+
+                # .retry untuk id yang tidak ada dan untuk tugas yang belum gagal
+                unknown_evt = FakeEvent(sender_id=42, raw_text=".retry zzzzzz")
+                await dispatch_message(unknown_evt, ctx)
+                self.assertIn("tidak ada di riwayat", unknown_evt.edits[-1])
+
+                active_task = queue.submit("mirror", "https://example.com/big.iso", _noop_runner)
+                active_evt = FakeEvent(sender_id=42, raw_text=f".retry {active_task.id}")
+                await dispatch_message(active_evt, ctx)
+                self.assertIn("Hanya tugas", active_evt.edits[-1])
+
+                # tunggu semua tugas berakhir sebelum memundurkan waktu
+                for _ in range(100):
+                    rows = queue.list_history(10)
+                    if all(
+                        row["status"] in {"selesai", "gagal", "dibatalkan"} for row in rows
+                    ):
+                        break
+                    await asyncio.sleep(0.02)
+
+                # prune menghapus baris selesai/gagal yang lebih tua dari batas
+                conn = sqlite3.connect(cfg.db_path)
+                try:
+                    conn.execute(
+                        "UPDATE tasks SET updated_at = ?", (time.time() - 40 * 86400,)
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                self.assertEqual(queue.prune_history(30), len(rows))
+                self.assertEqual(queue.list_history(5), [])
+                self.assertEqual(queue.prune_history(0), 0)
+            finally:
+                await queue.stop()
+
+
+async def _noop_runner(_task) -> str:
+    return "ok"
 
 
 if __name__ == "__main__":

@@ -53,6 +53,7 @@ async def run_bot() -> int:
         db_path=config.db_path,
         temp_root=config.temp_dir,
         max_concurrent=config.max_concurrent,
+        history_keep_days=config.history_keep_days,
     )
     recovered = await queue.start()
     if recovered:
@@ -93,6 +94,7 @@ async def run_bot() -> int:
     ctx = AppContext(
         config=config,
         owner_id=owner_id,
+        self_id=me.id,
         started_at=time.monotonic(),
         client=client,
         queue=queue,

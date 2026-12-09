@@ -158,6 +158,40 @@ class LinkStore:
             expires_at=expires_at,
         )
 
+    def list_active(self, *, limit: int, offset: int = 0) -> list[LinkEntry]:
+        """Ambil satu halaman link yang belum kedaluwarsa, dari yang terbaru."""
+        self.init_db()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT token, filename, file_path, expires_at
+                FROM file_links
+                WHERE expires_at > ?
+                ORDER BY created_at DESC, token ASC
+                LIMIT ? OFFSET ?
+                """,
+                (time.time(), limit, offset),
+            ).fetchall()
+        return [
+            LinkEntry(
+                token=row["token"],
+                filename=row["filename"],
+                file_path=Path(row["file_path"]),
+                expires_at=row["expires_at"],
+            )
+            for row in rows
+        ]
+
+    def revoke(self, token: str) -> bool:
+        """Cabut link aktif berdasarkan token lengkapnya."""
+        self.init_db()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM file_links WHERE token = ? AND expires_at > ?",
+                (token, time.time()),
+            )
+            return cur.rowcount == 1
+
     def resolve_request(self, token: str, requested_filename: str) -> Path | None:
         """Validasi token, TTL, kecocokan nama file, dan keamanan path."""
         if not token or not requested_filename:
