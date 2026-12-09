@@ -15,14 +15,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger("userbot.inline_bot")
 
 
-async def send_inline_menu(client: Any, username: str, command: Any, query: str) -> None:
+async def send_inline_menu(client: Any, username: str, command: Any, query: str) -> Any:
     chat = await command.get_input_chat()
     if chat is None:
         raise ValueError("The chat where the command was sent could not be found.")
     results = await client.inline_query(username, query, entity=chat)
     if not results:
         raise ValueError("The companion bot returned no inline results.")
-    await results[0].click(entity=chat, reply_to=command.id)
+    return await results[0].click(entity=chat, reply_to=command.id)
 
 
 async def start_inline_bot(ctx: AppContext) -> None:
@@ -37,7 +37,6 @@ async def start_inline_bot(ctx: AppContext) -> None:
     from telethon import TelegramClient, events
     from telethon.errors import MessageNotModifiedError
 
-    from .handlers import handle_help_button, handle_help_query
     from .inline_menu import handle_menu_button, handle_menu_query
     from .download_menus import handle_info_query
 
@@ -58,7 +57,7 @@ async def start_inline_bot(ctx: AppContext) -> None:
                 await asyncio.wait_for(bot.disconnect(), timeout=5)
         return
 
-    @bot.on(events.InlineQuery(pattern=r"^(?:help|magnet:([0-9a-f]+)|menu:[0-9a-f]{16}|info[ \t]+\S+[ \t]*)$"))
+    @bot.on(events.InlineQuery(pattern=r"^(?:magnet:([0-9a-f]+)|menu:[0-9a-f]{16}|info[ \t]+\S+[ \t]*)$"))
     async def on_query(event: Any) -> None:
         try:
             query = event.pattern_match.group(0)
@@ -66,8 +65,6 @@ async def start_inline_bot(ctx: AppContext) -> None:
                 await handle_menu_query(event, ctx, query.removeprefix("menu:"))
             elif query.startswith("info"):
                 await handle_info_query(event, ctx, query.split(maxsplit=1)[1].strip())
-            elif query == "help":
-                await handle_help_query(event, ctx)
             else:
                 await handle_magnet_query(event, ctx)
         except Exception as exc:
@@ -79,7 +76,7 @@ async def start_inline_bot(ctx: AppContext) -> None:
             if event.data.startswith(b"menu:"):
                 await handle_menu_button(event, ctx)
             elif event.data.startswith(b"help:"):
-                await handle_help_button(event, ctx)
+                await event.answer("This menu has expired. Send the command again.", alert=True)
             else:
                 await handle_magnet_button(event, ctx)
         except MessageNotModifiedError:
@@ -94,7 +91,7 @@ async def start_inline_bot(ctx: AppContext) -> None:
         try:
             prefix = ctx.config.cmd_prefix
             await event.respond(
-                f"Send `{prefix}help` to browse commands or `{prefix}mirror <magnet>` to select files."
+                f"Send `{prefix}menu` to open the dashboard or `{prefix}mirror <magnet>` to select files."
             )
         except Exception as exc:
             logger.warning("Could not send the companion bot instructions (%s).", type(exc).__name__)

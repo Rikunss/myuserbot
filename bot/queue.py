@@ -23,6 +23,7 @@ TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 RESTART_ERROR = "Interrupted by a bot restart."
 
 CancelHook = Callable[[], Awaitable[None]]
+FinishCallback = Callable[[str], Awaitable[None]]
 
 
 @dataclass
@@ -44,6 +45,7 @@ class TaskRecord:
     asyncio_task: asyncio.Task[Any] | None = None
     download_format: str | None = None
     download_output: str | None = None
+    on_finish: FinishCallback | None = None
 
 
 TaskRunner = Callable[[TaskRecord], Awaitable[str]]
@@ -65,9 +67,7 @@ class TaskQueue:
         self.max_concurrent = max(1, max_concurrent)
         self.history_keep_days = max(0, history_keep_days)
         self._last_prune_at = 0.0
-        self._queue: asyncio.Queue[tuple[TaskRecord, TaskRunner, Callable[[str], Awaitable[None]] | None]] = (
-            asyncio.Queue()
-        )
+        self._queue: asyncio.Queue[tuple[TaskRecord, TaskRunner]] = asyncio.Queue()
         self._tasks: dict[str, TaskRecord] = {}
         self._workers: list[asyncio.Task[None]] = []
         self._started = False
@@ -356,13 +356,33 @@ class TaskQueue:
             except OSError:
                 pass
 
+    async def _notify_finished(self, task: TaskRecord, summary: str) -> None:
+        callback = task.on_finish
+        task.on_finish = None
+        if callback is not None:
+            try:
+                await callback(summary)
+            except Exception:
+                logger.exception("Could not report the result for task %s.", task.id)
+
+    async def _finish_cancelled(self, task: TaskRecord, *, notify: bool = True) -> str:
+        if task.status != "cancelled":
+            self.set_status(task, "cancelled")
+        self._cleanup_task_files(task)
+        summary = f"Task `{task.id}` cancelled and partial files deleted."
+        if notify:
+            await self._notify_finished(task, summary)
+        else:
+            task.on_finish = None
+        return summary
+
     def submit(
         self,
         kind: str,
         source: str,
         runner: TaskRunner,
         *,
-        on_finish: Callable[[str], Awaitable[None]] | None = None,
+        on_finish: FinishCallback | None = None,
         retry_cmd: str | None = None,
         download_format: str | None = None,
     ) -> TaskRecord:
@@ -379,6 +399,7 @@ class TaskQueue:
             source=source,
             retry_cmd=retry_cmd,
             download_format=download_format,
+            on_finish=on_finish,
             status="queued",
             temp_dir=task_temp,
             snapshot=ProgressSnapshot(stage="queued", filename=source[:60]),
@@ -389,15 +410,15 @@ class TaskQueue:
             self._cleanup_task_files(task)
             raise
         self._tasks[task_id] = task
-        self._queue.put_nowait((task, runner, on_finish))
+        self._queue.put_nowait((task, runner))
         return task
 
     async def _worker_loop(self, worker_idx: int) -> None:
         while True:
-            task, runner, on_finish = await self._queue.get()
+            task, runner = await self._queue.get()
             try:
                 if task.cancel_event.is_set() or task.status == "cancelled":
-                    self._cleanup_task_files(task)
+                    await self._finish_cancelled(task)
                     continue
 
                 self.set_status(task, "download")
@@ -406,30 +427,26 @@ class TaskQueue:
                 task.asyncio_task = running
                 try:
                     summary = await running
+                except asyncio.CancelledError:
+                    await self._finish_cancelled(task, notify=self._started)
+                    if not self._started:
+                        raise
+                except Exception as exc:
                     if task.cancel_event.is_set():
-                        self.set_status(task, "cancelled")
+                        await self._finish_cancelled(task)
+                    else:
+                        logger.exception("Task %s failed (worker %d).", task.id, worker_idx)
+                        self.set_status(task, "failed", error=str(exc))
                         self._cleanup_task_files(task)
-                        if on_finish is not None:
-                            await on_finish(f"Task `{task.id}` cancelled.")
+                        await self._notify_finished(task, f"Task `{task.id}` failed (`{exc}`).")
+                else:
+                    if task.cancel_event.is_set():
+                        await self._finish_cancelled(task)
                     else:
                         self.set_status(task, "completed")
                         if task.temp_dir is not None and task.temp_dir.exists():
                             shutil.rmtree(task.temp_dir, ignore_errors=True)
-                        if on_finish is not None:
-                            await on_finish(summary)
-                except asyncio.CancelledError:
-                    self.set_status(task, "cancelled")
-                    self._cleanup_task_files(task)
-                    if not self._started:
-                        raise
-                    if on_finish is not None:
-                        await on_finish(f"Task `{task.id}` cancelled and partial files deleted.")
-                except Exception as exc:
-                    logger.exception("Task %s failed (worker %d).", task.id, worker_idx)
-                    self.set_status(task, "failed", error=str(exc))
-                    self._cleanup_task_files(task)
-                    if on_finish is not None:
-                        await on_finish(f"Task `{task.id}` failed (`{exc}`).")
+                        await self._notify_finished(task, summary)
                 finally:
                     task.asyncio_task = None
             finally:
@@ -456,9 +473,7 @@ class TaskQueue:
         if task.asyncio_task is not None and not task.asyncio_task.done():
             task.asyncio_task.cancel()
 
-        self.set_status(task, "cancelled")
-        self._cleanup_task_files(task)
-        return True, f"Task `{task.id}` cancelled and partial files deleted."
+        return True, await self._finish_cancelled(task)
 
     def get_active_tasks(self) -> list[TaskRecord]:
         """List running and queued tasks."""

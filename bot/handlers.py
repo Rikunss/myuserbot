@@ -107,6 +107,8 @@ class AppContext:
     magnet_menu_username: str | None = None
     inline_menus: dict[str, InlineMenu] = field(default_factory=dict)
     inline_info_lookup: asyncio.Task[dict] | None = None
+    pending_progress_deletions: set[asyncio.Task[None]] = field(default_factory=set)
+    pending_menu_expirations: set[asyncio.Task[None]] = field(default_factory=set)
 
 
 def parse_command(text: str | None, prefix: str) -> tuple[str, str] | None:
@@ -146,20 +148,19 @@ def owns_command_message(event: Any, ctx: AppContext) -> bool:
     return ctx.self_id is None or getattr(event, "sender_id", None) == ctx.self_id
 
 
-async def command_feedback(event: Any, ctx: AppContext, text: str) -> None:
+async def command_feedback(event: Any, ctx: AppContext, text: str) -> Any:
+    """Show feedback and return the message carrying it."""
     if owns_command_message(event, ctx):
-        await safe_edit(event, text)
-    else:
-        await event.reply(text)
+        return event if await safe_edit(event, text) else None
+    return await event.reply(text)
 
 
-def _help_sections(prefix: str) -> dict[str, tuple[str, str]]:
+def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
     p = prefix
     return {
         "system": (
             "System",
-            f"`{p}help` — Browse available commands\n"
-            f"`{p}menu` — Open Tasks, Files, Links, and System controls\n"
+            f"`{p}menu` — Open the dashboard and command reference\n"
             f"`{p}profile` — Show your Telegram profile or the sender of a replied-to message\n"
             f"`{p}ping` — Check bot responsiveness and message edit latency\n"
             f"`{p}sys` — Show system, storage, CPU, RAM, battery, and service information\n"
@@ -205,54 +206,8 @@ def _help_sections(prefix: str) -> dict[str, tuple[str, str]]:
 def build_help_text(prefix: str) -> str:
     """Build the full command list for chats where inline help is unavailable."""
     sections = [HELP_TITLE]
-    sections.extend(f"**{title}**\n{commands}" for title, commands in _help_sections(prefix).values())
+    sections.extend(f"**{title}**\n{commands}" for title, commands in help_sections(prefix).values())
     return "\n\n".join(sections)
-
-
-def _build_help_menu(prefix: str, category: str = "overview") -> tuple[str, list[list[Any]]]:
-    from telethon import Button
-
-    sections = _help_sections(prefix)
-    if category == "overview":
-        buttons = [[Button.inline(title, f"help:{key}")] for key, (title, _) in sections.items()]
-        return f"{HELP_TITLE}\n\nChoose a category to see its commands.", buttons
-
-    title, commands = sections[category]
-    return f"**{title}**\n\n{commands}", [[Button.inline("Back", "help:overview")]]
-
-
-async def handle_help(event: Any, ctx: AppContext) -> None:
-    username = ctx.magnet_menu_username
-    if ctx.client is not None and username:
-        try:
-            await asyncio.wait_for(send_inline_menu(ctx.client, username, event, "help"), timeout=10)
-            return
-        except Exception as exc:
-            logger.warning("Could not send the inline help menu (%s).", type(exc).__name__)
-    await safe_edit(event, build_help_text(ctx.config.cmd_prefix))
-
-
-async def handle_help_query(event: Any, ctx: AppContext) -> None:
-    results = []
-    if event.sender_id == (ctx.self_id or ctx.owner_id):
-        text, buttons = _build_help_menu(ctx.config.cmd_prefix)
-        results.append(event.builder.article("Userbot commands", text=text, buttons=buttons))
-    await event.answer(results, cache_time=0, private=True)
-
-
-async def handle_help_button(event: Any, ctx: AppContext) -> None:
-    if not is_owner(event.sender_id, ctx.owner_id):
-        await event.answer("Only the userbot owner can use this menu.", alert=True)
-        return
-
-    try:
-        category = event.data.removeprefix(b"help:").decode("ascii")
-        text, buttons = _build_help_menu(ctx.config.cmd_prefix, category)
-    except (KeyError, UnicodeDecodeError):
-        await event.answer("This help menu button is unavailable.", alert=True)
-        return
-    await event.answer()
-    await event.edit(text, buttons=buttons)
 
 
 async def handle_ping(event: Any) -> None:
@@ -1392,9 +1347,6 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         if await open_command_menu(event, ctx, cmd, args) or await open_download_menu(event, ctx, cmd, args):
             return True
 
-    if cmd == "help":
-        await handle_help(event, ctx)
-        return True
     if cmd == "profile":
         from .profile import handle_profile
 

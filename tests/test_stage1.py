@@ -141,12 +141,12 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(handled)
             self.assertEqual(non_owner_evt.edits, [])
 
-            # .help
-            help_evt = FakeEvent(sender_id=42, raw_text=".help")
-            self.assertTrue(await dispatch_message(help_evt, ctx))
-            self.assertEqual(len(help_evt.edits), 1)
-            self.assertIn(".ping", help_evt.edits[0])
-            self.assertIn(".sys", help_evt.edits[0])
+            menu_evt = FakeEvent(sender_id=42, raw_text=".menu")
+            self.assertTrue(await dispatch_message(menu_evt, ctx))
+            self.assertEqual(len(menu_evt.edits), 1)
+            self.assertIn(".ping", menu_evt.edits[0])
+            self.assertIn(".sys", menu_evt.edits[0])
+            self.assertFalse(await dispatch_message(FakeEvent(sender_id=42, raw_text=".help"), ctx))
 
             # .ping
             ping_evt = FakeEvent(sender_id=42, raw_text=".ping")
@@ -163,7 +163,7 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("CPU cores:", sys_evt.edits[0])
             self.assertIn("Services:", sys_evt.edits[0])
 
-    async def test_help_replies_with_inline_menu_and_falls_back_to_text(self) -> None:
+    async def test_menu_posts_dashboard_and_falls_back_to_text(self) -> None:
         cfg = Config.load(environ={"API_ID": "123", "API_HASH": "hash", "CMD_PREFIX": "!"})
         chat = object()
         result = SimpleNamespace(click=AsyncMock())
@@ -171,23 +171,27 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
         ctx = AppContext(
             config=cfg, owner_id=42, started_at=time.monotonic(), client=client, magnet_menu_username="menu_bot",
         )
-        event = FakeEvent(sender_id=42, raw_text="!help")
+        event = FakeEvent(sender_id=42, raw_text="!menu")
         event.id = 5
         event.get_input_chat = AsyncMock(return_value=chat)
 
         self.assertTrue(await dispatch_message(event, ctx))
-        client.inline_query.assert_awaited_once_with("menu_bot", "help", entity=chat)
+        client.inline_query.assert_awaited_once()
+        username, query = client.inline_query.await_args.args
+        self.assertEqual(username, "menu_bot")
+        self.assertRegex(query, r"^menu:[0-9a-f]{16}$")
+        self.assertEqual(client.inline_query.await_args.kwargs, {"entity": chat})
         result.click.assert_awaited_once_with(entity=chat, reply_to=event.id)
         self.assertEqual(event.edits, [])
 
         result.click.side_effect = RuntimeError("Inline messages are restricted")
-        with self.assertLogs("userbot.handlers", level="WARNING"):
+        with self.assertLogs("userbot.inline_menu", level="WARNING"):
             self.assertTrue(await dispatch_message(event, ctx))
         self.assertEqual(len(event.edits), 1)
         for command in ("!sys", "!yt", "!mirror", "!history", "!link"):
             self.assertIn(command, event.edits[0])
 
-    async def test_companion_bot_routes_help_categories_and_checks_owner(self) -> None:
+    async def test_companion_bot_routes_dashboard_help_and_checks_owner(self) -> None:
         cfg = Config.load(environ={
             "API_ID": "123", "API_HASH": "hash", "CMD_PREFIX": "!", "MAGNET_MENU_BOT_TOKEN": "456:fake",
         })
@@ -223,7 +227,13 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
             await start_inline_bot(ctx)
             query_pattern, query_handler = handlers["query"]
             button_pattern, button_handler = handlers["button"]
-            match = query_pattern.fullmatch("help")
+            post = SimpleNamespace(click=AsyncMock())
+            ctx.client = SimpleNamespace(inline_query=AsyncMock(return_value=[post]))
+            command = FakeEvent(sender_id=42, raw_text="!menu")
+            command.id = 5
+            command.get_input_chat = AsyncMock(return_value=object())
+            self.assertTrue(await dispatch_message(command, ctx))
+            match = query_pattern.fullmatch(ctx.client.inline_query.await_args.args[1])
             self.assertIsNotNone(match)
             self.assertEqual(query_pattern.fullmatch("magnet:abc123")[1], "abc123")
             self.assertIsNotNone(button_pattern.match(b"magnet:abc123:page:0:1"))
@@ -240,7 +250,7 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
             await query_handler(query)
             query.answer.assert_awaited_once_with([result], cache_time=0, private=True)
             overview = article.call_args.kwargs
-            buttons = [row[0] for row in overview["buttons"]]
+            buttons = dict(button for row in overview["buttons"] for button in row)
 
             async def press(data, sender_id=42):
                 self.assertIsNotNone(button_pattern.match(data))
@@ -255,23 +265,30 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
                 "Tasks": "`!history [count]`",
                 "Direct Links": "`!unlink <id>`",
             }
-            self.assertEqual([label for label, _ in buttons], list(categories))
-            for label, data in buttons:
-                category = await press(data)
-                category.answer.assert_awaited_once_with()
-                self.assertIn(categories[label], category.edit.await_args.args[0])
-                self.assertEqual(category.edit.await_args.kwargs["buttons"], [[("Back", b"help:overview")]])
-
-            back = await press(b"help:overview")
-            back.edit.assert_awaited_once_with(overview["text"], buttons=overview["buttons"])
-
-            denied = await press(buttons[0][1], sender_id=7)
+            self.assertEqual(list(buttons), ["Tasks", "Files", "Links", "System", "Help"])
+            denied = await press(buttons["Help"], sender_id=7)
             denied.answer.assert_awaited_once_with("Only the userbot owner can use this menu.", alert=True)
             denied.edit.assert_not_awaited()
 
-            invalid = await press(b"help:missing")
-            invalid.answer.assert_awaited_once_with("This help menu button is unavailable.", alert=True)
-            invalid.edit.assert_not_awaited()
+            help_page = await press(buttons["Help"])
+            self.assertIn("Command Help", help_page.edit.await_args.args[0])
+            choices = dict(button for row in help_page.edit.await_args.kwargs["buttons"] for button in row)
+            self.assertEqual(list(choices), [*categories, "Menu"])
+            for label, command_text in categories.items():
+                category = await press(choices[label])
+                category.answer.assert_awaited_once_with()
+                self.assertIn(command_text, category.edit.await_args.args[0])
+                navigation = dict(button for row in category.edit.await_args.kwargs["buttons"] for button in row)
+                back = await press(navigation["Back"])
+                choices = dict(button for row in back.edit.await_args.kwargs["buttons"] for button in row)
+
+            home = await press(choices["Menu"])
+            self.assertEqual(home.edit.await_args.args[0], overview["text"])
+            self.assertEqual([label for row in home.edit.await_args.kwargs["buttons"] for label, _ in row], list(buttons))
+
+            legacy = await press(b"help:system")
+            legacy.answer.assert_awaited_once_with("This menu has expired. Send the command again.", alert=True)
+            legacy.edit.assert_not_awaited()
 
 
 

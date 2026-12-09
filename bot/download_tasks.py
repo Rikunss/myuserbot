@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
@@ -14,6 +16,9 @@ from .queue import TaskRecord
 
 if TYPE_CHECKING:
     from .handlers import AppContext
+
+logger = logging.getLogger("userbot.download_tasks")
+CANCELLED_MESSAGE_DELETE_DELAY = 3
 
 
 @dataclass(frozen=True)
@@ -121,7 +126,7 @@ async def submit_download(
 ) -> TaskRecord | None:
     """Resolve duplicates and submit the requested delivery to the existing queue."""
     from .command_menus import open_task_menu, show_task
-    from .handlers import _ensure_space_or_reply, _make_reporter, safe_edit
+    from .handlers import _ensure_space_or_reply, _make_reporter, owns_command_message, safe_edit
 
     queue = ctx.queue
     assert queue is not None
@@ -210,8 +215,25 @@ async def submit_download(
             task.download_output = saved
         return summary
 
-    async def on_finish(summary: str) -> None:
+    async def clear_cancelled_message(summary: str) -> None:
         await safe_edit(event, summary)
+        await asyncio.sleep(CANCELLED_MESSAGE_DELETE_DELAY)
+        try:
+            await event.delete()
+        except Exception as exc:
+            logger.warning("Could not delete the progress message for task %s (%s).", task.id, type(exc).__name__)
+
+    async def on_finish(summary: str) -> None:
+        if (
+            task.status == "cancelled"
+            and owns_command_message(event, ctx)
+            and callable(getattr(event, "delete", None))
+        ):
+            cleanup = asyncio.create_task(clear_cancelled_message(summary))
+            ctx.pending_progress_deletions.add(cleanup)
+            cleanup.add_done_callback(ctx.pending_progress_deletions.discard)
+        else:
+            await safe_edit(event, summary)
 
     task = queue.submit(
         request.kind, request.source, runner, on_finish=on_finish,

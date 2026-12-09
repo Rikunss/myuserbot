@@ -141,6 +141,11 @@ async def run_bot() -> int:
             await asyncio.gather(lookup, return_exceptions=True)
         if ctx.magnet_menu_bot is not None:
             await ctx.magnet_menu_bot.disconnect()
+        pending_deletions = tuple(ctx.pending_progress_deletions | ctx.pending_menu_expirations)
+        for deletion in pending_deletions:
+            deletion.cancel()
+        if pending_deletions:
+            await asyncio.gather(*pending_deletions, return_exceptions=True)
         await fileserver.stop()
         await mirror_client.close()
         if client.is_connected():

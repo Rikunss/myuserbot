@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("userbot.inline_menu")
 MAX_OPEN_MENUS = 64
+MENU_IDLE_TIMEOUT_SECONDS = 30
 MenuAction = Callable[["MenuClick"], Awaitable[None]]
 MenuButton = tuple[str, MenuAction]
 
@@ -32,6 +33,9 @@ class InlineMenu:
     page: MenuPage
     revision: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    message: Any = None
+    expire_on_idle: bool = False
+    expiration: asyncio.Task[None] | None = None
 
 
 @dataclass
@@ -77,24 +81,68 @@ def _buttons(menu_id: str, page: MenuPage, revision: int) -> list[list[Any]] | N
     ] or None
 
 
-async def open_inline_menu(origin: Any, ctx: AppContext, page: MenuPage) -> bool:
+def schedule_menu_expiry(
+    ctx: AppContext, message: Any, *, menu_id: str | None = None,
+) -> asyncio.Task[None] | None:
+    delete = getattr(message, "delete", None)
+    if menu_id is None and not callable(delete):
+        return None
+
+    async def expire() -> None:
+        await asyncio.sleep(MENU_IDLE_TIMEOUT_SECONDS)
+        if menu_id is not None:
+            ctx.inline_menus.pop(menu_id, None)
+        if callable(delete):
+            try:
+                await delete()
+            except Exception as exc:
+                logger.warning("Could not delete an idle dashboard message (%s).", type(exc).__name__)
+
+    task = asyncio.create_task(expire())
+    ctx.pending_menu_expirations.add(task)
+    task.add_done_callback(ctx.pending_menu_expirations.discard)
+    return task
+
+
+def _cancel_expiry(menu: InlineMenu) -> None:
+    if menu.expiration is not None:
+        menu.expiration.cancel()
+        menu.expiration = None
+
+
+def _schedule_idle_expiry(ctx: AppContext, menu_id: str, menu: InlineMenu) -> None:
+    if menu.expire_on_idle:
+        _cancel_expiry(menu)
+        menu.expiration = schedule_menu_expiry(ctx, menu.message, menu_id=menu_id)
+
+
+async def open_inline_menu(
+    origin: Any, ctx: AppContext, page: MenuPage, *, expire_on_idle: bool = False,
+) -> bool:
     """Post a reply to the original command and keep its chat context for later clicks."""
     username = ctx.magnet_menu_username
     if ctx.client is None or not username:
         return False
     menu_id = secrets.token_hex(8)
-    ctx.inline_menus[menu_id] = InlineMenu(origin, page)
+    menu = InlineMenu(origin, page, expire_on_idle=expire_on_idle)
+    ctx.inline_menus[menu_id] = menu
     try:
-        await asyncio.wait_for(send_inline_menu(ctx.client, username, origin, f"menu:{menu_id}"), timeout=10)
+        menu.message = await asyncio.wait_for(
+            send_inline_menu(ctx.client, username, origin, f"menu:{menu_id}"), timeout=10,
+        )
     except asyncio.CancelledError:
         ctx.inline_menus.pop(menu_id, None)
+        _cancel_expiry(menu)
         raise
     except Exception as exc:
         ctx.inline_menus.pop(menu_id, None)
+        _cancel_expiry(menu)
         logger.warning("Could not send an inline menu (%s).", type(exc).__name__)
         return False
     if len(ctx.inline_menus) > MAX_OPEN_MENUS:
         ctx.inline_menus.pop(next(iter(ctx.inline_menus)))
+    if not menu.lock.locked():
+        _schedule_idle_expiry(ctx, menu_id, menu)
     return True
 
 
@@ -131,6 +179,9 @@ async def handle_menu_button(event: Any, ctx: AppContext) -> None:
         return
 
     async with menu.lock:
+        if ctx.inline_menus.get(menu_id) is not menu:
+            await event.answer("This menu has expired. Send the command again.", alert=True)
+            return
         try:
             if menu.revision != revision:
                 raise IndexError
@@ -139,10 +190,13 @@ async def handle_menu_button(event: Any, ctx: AppContext) -> None:
             await event.answer("This button is out of date. Use the current menu.", alert=True)
             return
         ctx.inline_menus[menu_id] = ctx.inline_menus.pop(menu_id)
-        await event.answer()
+        _cancel_expiry(menu)
         click = MenuClick(ctx, event, menu_id, menu)
         try:
+            await event.answer()
             await action(click)
         except Exception as exc:
             logger.warning("Could not complete an inline action (%s).", type(exc).__name__)
             await click.show(MenuPage("Could not complete this action. Send the command again."))
+        finally:
+            _schedule_idle_expiry(ctx, menu_id, menu)

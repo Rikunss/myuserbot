@@ -19,6 +19,7 @@ from .handlers import (
     _create_links_for_target,
     _format_links_reply,
     _parse_link_args,
+    build_help_text,
     command_feedback,
     format_recent_logs,
     format_system_status,
@@ -26,12 +27,22 @@ from .handlers import (
     handle_restart,
     handle_retry,
     handle_speedtest,
+    help_sections,
     parse_links_page,
     parse_listing_args,
     send_private_links,
 )
 from .inline_bot import send_inline_menu
-from .inline_menu import MenuAction, MenuButton, MenuClick, MenuPage, display_name, is_owner_chat, open_inline_menu
+from .inline_menu import (
+    MenuAction,
+    MenuButton,
+    MenuClick,
+    MenuPage,
+    display_name,
+    is_owner_chat,
+    open_inline_menu,
+    schedule_menu_expiry,
+)
 from .storage import delete_download, format_bytes, format_duration, list_downloads, resolve_safe_download_path
 
 TASK_PAGE_SIZE = 5
@@ -63,23 +74,34 @@ def _dashboard_page() -> MenuPage:
     return MenuPage("**Userbot menu**", [
         [("Tasks", show_tasks), ("Files", _show_files)],
         [("Links", _show_links), ("System", _show_system)],
+        [("Help", _show_help)],
     ])
 
 
 async def show_dashboard(click: MenuClick) -> None:
     await click.show(_dashboard_page())
+    click.menu.expire_on_idle = True
+
+
+async def _show_help(click: MenuClick) -> None:
+    rows = [
+        [(title, partial(_show_help_category, category=category))]
+        for category, (title, _) in help_sections(click.ctx.config.cmd_prefix).items()
+    ]
+    rows.append([("Menu", show_dashboard)])
+    await click.show(MenuPage("**Command Help**", rows))
+
+
+async def _show_help_category(click: MenuClick, *, category: str) -> None:
+    title, commands = help_sections(click.ctx.config.cmd_prefix)[category]
+    await click.show(MenuPage(f"**{title}**\n\n{commands}", [[("Back", _show_help), ("Menu", show_dashboard)]]))
 
 
 async def handle_dashboard(origin: Any, ctx: AppContext) -> None:
-    if await open_inline_menu(origin, ctx, _dashboard_page()):
+    if await open_inline_menu(origin, ctx, _dashboard_page(), expire_on_idle=True):
         return
-    prefix = ctx.config.cmd_prefix
-    await command_feedback(
-        origin,
-        ctx,
-        f"**Userbot menu**\nTasks `{prefix}status` · Files `{prefix}ls`\n"
-        f"Links `{prefix}links` · System `{prefix}sys`",
-    )
+    message = await command_feedback(origin, ctx, build_help_text(ctx.config.cmd_prefix))
+    schedule_menu_expiry(ctx, message)
 
 
 def _task_page(

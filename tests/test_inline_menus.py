@@ -147,8 +147,92 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         await self.press(retry)
         self.assertEqual(len(self.queue.list_history()), 4)
 
+    async def test_cancelling_a_queued_download_deletes_its_progress_message(self) -> None:
+        command = Message(".yt https://youtu.be/queued 720")
+        command.delete = AsyncMock()
+        await self.send(command)
+        task, = self.queue.get_active_tasks()
+        cancel_command = Message(f".cancel {task.id}")
+        cancel_command.delete = AsyncMock()
+        delay_started = asyncio.Event()
+        release_delay = asyncio.Event()
+
+        async def wait_for_delete(_delay: float) -> None:
+            delay_started.set()
+            await release_delay.wait()
+
+        delay = AsyncMock(side_effect=wait_for_delete)
+        with patch("bot.download_tasks.asyncio", SimpleNamespace(create_task=asyncio.create_task, sleep=delay)):
+            await self.send(cancel_command)
+            await asyncio.wait_for(delay_started.wait(), timeout=5)
+            pending = tuple(self.ctx.pending_progress_deletions)
+            self.assertEqual(task.status, "cancelled")
+            self.assertIn("cancelled", command.edits[-1])
+            delay.assert_awaited_once_with(3)
+            command.delete.assert_not_awaited()
+
+            await self.queue.start()
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+            release_delay.set()
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+        command.delete.assert_awaited_once_with()
+        cancel_command.delete.assert_not_awaited()
+        self.assertEqual(self.ctx.pending_progress_deletions, set())
+
+    async def test_cancelling_an_upload_from_the_tasks_menu_only_deletes_progress(self) -> None:
+        await self.queue.start()
+        source = self.ctx.config.download_dir / "upload.mp4"
+        source.write_bytes(b"video")
+        command = Message(".yt https://youtu.be/upload 720")
+        command.delete = AsyncMock()
+        dashboard = Message(".status")
+        dashboard.delete = AsyncMock()
+        uploading = asyncio.Event()
+        delay_started = asyncio.Event()
+        release_delay = asyncio.Event()
+
+        async def hold_upload(*args, **kwargs):
+            uploading.set()
+            await asyncio.Future()
+
+        async def wait_for_delete(_delay: float) -> None:
+            delay_started.set()
+            await release_delay.wait()
+
+        delay = AsyncMock(side_effect=wait_for_delete)
+        with (
+            patch("bot.handlers.download_media", return_value=source),
+            patch("bot.handlers.upload_files", side_effect=hold_upload),
+            patch("bot.download_tasks.asyncio", SimpleNamespace(create_task=asyncio.create_task, sleep=delay)),
+        ):
+            await self.send(command)
+            await asyncio.wait_for(uploading.wait(), timeout=5)
+            task, = self.queue.get_active_tasks()
+            self.assertEqual(task.status, "upload")
+            await self.send(dashboard)
+            await self.press(f"Cancel {task.id}")
+            await self.press("Cancel task")
+
+            await asyncio.wait_for(delay_started.wait(), timeout=5)
+            pending = tuple(self.ctx.pending_progress_deletions)
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+            self.assertEqual(task.status, "cancelled")
+            self.assertFalse(source.exists())
+            self.assertIn("Active Tasks", self.page["text"])
+            delay.assert_awaited_once_with(3)
+            command.delete.assert_not_awaited()
+
+            release_delay.set()
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+        command.delete.assert_awaited_once_with()
+        dashboard.delete.assert_not_awaited()
+
     async def test_dashboard_opens_each_section_and_falls_back_to_text(self) -> None:
         await self.send(Message(".menu"))
+        home_text = self.page["text"]
+        home_buttons = list(self.buttons())
         for button, title in (
             ("Tasks", "Active Tasks"), ("Files", "Download Folder"),
             ("Links", "Active Direct Links"), ("System", "System Status"),
@@ -156,11 +240,92 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             await self.press(button)
             self.assertIn(title, self.page["text"])
             await self.press("Menu")
+            self.assertEqual(self.page["text"], home_text)
+            self.assertEqual(list(self.buttons()), home_buttons)
         self.ctx.magnet_menu_username = None
         message = Message(".menu")
         await self.send(message)
         for command in (".status", ".ls", ".links", ".sys"):
             self.assertIn(command, message.edits[-1])
+
+    async def test_dashboard_expires_after_idle_and_restarts_timer_after_action(self) -> None:
+        posted = SimpleNamespace(delete=AsyncMock())
+        command = Message(".menu")
+        command.delete = AsyncMock()
+        self.result.click.return_value = posted
+        waits: asyncio.Queue[tuple[float, asyncio.Event]] = asyncio.Queue()
+        action_started = asyncio.Event()
+        release_action = asyncio.Event()
+
+        async def sleep(delay: float) -> None:
+            release = asyncio.Event()
+            waits.put_nowait((delay, release))
+            await release.wait()
+
+        async def show_system(_ctx) -> str:
+            action_started.set()
+            await release_action.wait()
+            return "System Status"
+
+        timer = SimpleNamespace(
+            sleep=sleep, create_task=asyncio.create_task, wait_for=asyncio.wait_for, CancelledError=asyncio.CancelledError,
+        )
+        with (
+            patch("bot.inline_menu.asyncio", timer),
+            patch("bot.command_menus.format_system_status", side_effect=show_system),
+        ):
+            await self.send(command)
+            delay, first_deadline = await asyncio.wait_for(waits.get(), timeout=5)
+            self.assertEqual(delay, 30)
+            menu, = self.ctx.inline_menus.values()
+            first_timer = menu.expiration
+            system = self.buttons()["System"]
+            denied = await self.press(system, sender_id=7)
+            denied.assert_awaited_once_with("Only the userbot owner can use this menu.", alert=True)
+            self.assertIs(menu.expiration, first_timer)
+
+            processing = asyncio.create_task(self.press(system))
+            await asyncio.wait_for(action_started.wait(), timeout=5)
+            first_deadline.set()
+            await asyncio.gather(first_timer, return_exceptions=True)
+            self.assertTrue(first_timer.cancelled())
+            self.assertTrue(waits.empty())
+            posted.delete.assert_not_awaited()
+
+            release_action.set()
+            await asyncio.wait_for(processing, timeout=5)
+            delay, new_deadline = await asyncio.wait_for(waits.get(), timeout=5)
+            self.assertEqual(delay, 30)
+            self.assertIn("System Status", self.page["text"])
+            posted.delete.assert_not_awaited()
+
+            new_deadline.set()
+            await asyncio.wait_for(menu.expiration, timeout=5)
+            self.assertEqual(self.ctx.inline_menus, {})
+            expired = await self.press(self.buttons()["Menu"])
+            expired.assert_awaited_once_with("This menu has expired. Send the command again.", alert=True)
+
+        self.assertEqual(self.ctx.pending_menu_expirations, set())
+        posted.delete.assert_awaited_once_with()
+        command.delete.assert_not_awaited()
+
+    async def test_dashboard_text_fallback_expires_the_bot_reply(self) -> None:
+        self.ctx.magnet_menu_username = None
+        self.ctx.self_id = 43
+        reply = SimpleNamespace(delete=AsyncMock())
+        command = Message(".menu")
+        command.delete = AsyncMock()
+        command.reply = AsyncMock(return_value=reply)
+        delay = AsyncMock()
+        with patch("bot.inline_menu.asyncio", SimpleNamespace(sleep=delay, create_task=asyncio.create_task)):
+            await self.send(command)
+            task, = self.ctx.pending_menu_expirations
+            await asyncio.wait_for(task, timeout=5)
+
+        delay.assert_awaited_once_with(30)
+        self.assertIn("Telegram Mirror Userbot Commands", command.reply.await_args.args[0])
+        reply.delete.assert_awaited_once_with()
+        command.delete.assert_not_awaited()
 
     async def test_grab_lists_distinct_urls_and_uses_selected_format(self) -> None:
         source = Message("Read https://example.com/archive.zip, or https://example.com/archive.zip.")
@@ -488,6 +653,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         path = self.ctx.config.download_dir / "sample.mp4"
         path.write_bytes(b"video")
         command = Message(".yt https://youtu.be/sample", chat_id=-123, message_id=7)
+        command.delete = AsyncMock()
         with (
             patch("bot.handlers.download_media", return_value=path) as download,
             patch("bot.handlers.upload_files", return_value=1) as upload,
@@ -499,6 +665,8 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(upload.await_args.args[:2], (self.ctx.client, command.chat_id))
         self.assertEqual(upload.await_args.kwargs["reply_to"], command.id)
         self.assertEqual(self.queue.list_history(1)[0]["status"], "completed")
+        self.assertEqual(self.ctx.pending_progress_deletions, set())
+        command.delete.assert_not_awaited()
 
     async def test_batch_keeps_multiline_input_and_opens_tasks(self) -> None:
         self.ctx.mirror = object()

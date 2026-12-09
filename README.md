@@ -4,7 +4,7 @@ A personal Telegram userbot built with Python `asyncio` and Telethon. It runs ar
 
 ## Features by Stage
 
-- [x] **Stage 1 — Foundation.** Includes `.env` configuration, Telethon sign-in, the `OWNER_ID` filter, log rotation, `.help`, `.ping`, `.sys`, and `scripts/install_termux.sh`.
+- [x] **Stage 1 — Foundation.** Includes `.env` configuration, Telethon sign-in, the `OWNER_ID` filter, log rotation, `.menu`, `.ping`, `.sys`, and `scripts/install_termux.sh`.
 - [x] **Stage 2 — YouTube.** Includes a task queue, progress updates at most once every five seconds, `.yt`, `.ytaudio`, `.status`, `.cancel`, and streamable video uploads.
 - [x] **Stage 3 — Mirror.** Includes the `aria2c` daemon, `.mirror`, `.ls`, `.del`, large-file splitting, and the `MIN_FREE_GB` check.
 - [x] **Stage 4 — Direct Links.** Includes an `aiohttp` file server with HTTP Range support, per-file tokens with expiration, `.link`, and Cloudflare Tunnel setup.
@@ -35,7 +35,7 @@ A personal Telegram userbot built with Python `asyncio` and Telethon. It runs ar
 2. Enter your phone number and Telegram verification code on first sign-in. Confirm that the session file appears in `DATA_DIR` (by default, `~/.userbot/userbot.session`).
 3. Send these commands from the owner's account, for example in **Saved Messages**.
 
-   - `.help` shows category buttons when the companion bot is configured. Open a category and use **Back** to return to the menu. Without inline messages, confirm that `.help` shows the full command list as text.
+   - `.menu` opens the dashboard. Tap **Help** to browse command categories. In a chat that restricts inline messages, `.menu` shows the full command list as text.
    - `.ping` edits the message to show `Pong! <number> ms`.
    - `.sys` shows uptime, available internal and SD card storage, RAM usage, the bot's RSS, and battery information when Termux:API is installed.
 
@@ -53,7 +53,7 @@ A personal Telegram userbot built with Python `asyncio` and Telethon. It runs ar
 2. Send `.yt <playlist_url>` and confirm the bot reports that playlists are unsupported.
 3. Send `.ytaudio <url>` and choose **Original audio** if prompted. Send `.ytaudio <url> mp3` to get an `.mp3` file directly.
 4. Submit more than `MAX_CONCURRENT` tasks, then send `.status`. Confirm it shows active and queued tasks with their progress.
-5. Send `.cancel <id>` for a running task. Confirm that the download stops immediately and that the partial files in `~/.userbot/tmp/<id>` are removed.
+5. Send `.cancel <id>` for a running task. Confirm the download stops, the partial files in `~/.userbot/tmp/<id>` are removed, and the progress message disappears three seconds after showing the cancellation.
 
 ## Stage 3 Manual Test
 
@@ -83,8 +83,7 @@ The menus appear as replies, and only the userbot owner can use their buttons. S
 
 | Command | Buttons |
 | --- | --- |
-| `.help` | Browse command descriptions and syntax by category. |
-| `.menu` | Open Tasks, Files, Links, and System from one dashboard. |
+| `.menu` | Open Tasks, Files, Links, System, and the Help command reference. |
 | `.status` or `.history [count]` | Page through active or recent tasks. Confirm cancellation or retry an eligible task with a saved source. Bare `.cancel` and `.retry` also open these menus. |
 | `.ls [keyword]` or `.del` | Browse files, sort by name, size, or date, and select an item to create a link or confirm deletion. Type a keyword after `.ls` to filter names. |
 | `.links [page]` or `.unlink` | Browse active links, send one privately, or confirm sharing or revocation. |
@@ -94,6 +93,8 @@ The menus appear as replies, and only the userbot owner can use their buttons. S
 | `.mirror <url>` | Choose a Telegram upload or a direct link. For a magnet, open folders and select the files to download. |
 | `.link [url\|filename]` | Browse local files or choose an expiry for a source. An explicit `--ttl` skips the expiry menu. |
 | `.grab` as a reply | Pick a URL or Telegram attachment, then choose an upload or direct link. |
+
+The dashboard and its text fallback disappear after 30 seconds of inactivity. Each valid owner button action restarts the timer when it finishes.
 
 Links created in a shared chat go to the owner's private chat by default. To post one in the current chat, use **Share here** in `.links` or add `--share` at the end of `.link`.
 
