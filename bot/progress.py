@@ -1,4 +1,4 @@
-"""Formatting pesan progress dan throttling edit pesan (maks 1x per 5 detik)."""
+"""Progress messages with edits limited to once every five seconds."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ PROGRESS_INTERVAL_SECONDS = 5.0
 
 @dataclass
 class ProgressSnapshot:
-    """Data progress terkini dari suatu tugas download/proses/upload."""
+    """Latest progress for a task during download, processing, or upload."""
 
     stage: str
     filename: str
@@ -36,8 +36,8 @@ def _render_bar(percent: float, width: int = 12) -> str:
 
 
 def format_progress_message(task_id: str, snap: ProgressSnapshot) -> str:
-    """Bangun teks status progress sesuai syarat PRD."""
-    name = snap.filename or "Mempersiapkan..."
+    """Build a progress message for the task."""
+    name = snap.filename or "Preparing..."
     if len(name) > 80:
         name = name[:77] + "..."
 
@@ -49,11 +49,11 @@ def format_progress_message(task_id: str, snap: ProgressSnapshot) -> str:
     eta_part = format_duration(snap.eta) if snap.eta is not None and snap.eta >= 0 else "-"
 
     return (
-        f"**Tugas `{task_id}`** — `{snap.stage}`\n"
+        f"**Task `{task_id}`** — `{snap.stage}`\n"
         f"• File: `{name}`\n"
         f"• Progress: `{_render_bar(pct)} {pct:.1f}%`\n"
-        f"• Ukuran: `{size_part}`\n"
-        f"• Kecepatan: `{speed_part}` | ETA: `{eta_part}`"
+        f"• Size: `{size_part}`\n"
+        f"• Speed: `{speed_part}` | ETA: `{eta_part}`"
     )
 
 
@@ -61,7 +61,7 @@ EditFunc = Callable[[Any, str], Coroutine[Any, Any, bool]]
 
 
 class ProgressReporter:
-    """Mengelola update progress pesan dengan pembatasan interval edit."""
+    """Manage progress messages with a minimum interval between edits."""
 
     def __init__(
         self,
@@ -82,7 +82,7 @@ class ProgressReporter:
         self._lock = asyncio.Lock()
 
     async def update(self, snap: ProgressSnapshot, *, force: bool = False) -> bool:
-        """Perbarui snapshot dan edit pesan jika interval sudah lewat atau force=True."""
+        """Update the snapshot and edit the message after the interval or when force=True."""
         if self._on_snapshot is not None:
             self._on_snapshot(snap)
 

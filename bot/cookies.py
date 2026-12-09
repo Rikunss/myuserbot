@@ -1,4 +1,4 @@
-"""Pembacaan dan penyimpanan cookie YouTube dari pesan pemilik."""
+"""Read and save YouTube cookies from the owner's messages."""
 
 from __future__ import annotations
 
@@ -13,11 +13,11 @@ NETSCAPE_HEADER = "# Netscape HTTP Cookie File"
 COOKIE_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 COOKIE_VALUE = re.compile(r"[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*")
 COOKIE_DOMAIN = re.compile(r"\.?[a-z0-9-]+(?:\.[a-z0-9-]+)*")
-NETSCAPE_ERROR = "Format file cookie Netscape tidak valid."
+NETSCAPE_ERROR = "Invalid Netscape cookie file format."
 
 
 class CookieInputError(ValueError):
-    """Galat input atau penyimpanan tanpa menampilkan materi cookie."""
+    """A cookie input or storage error that omits cookie values."""
 
 
 def _valid_pair(name: str, value: str) -> bool:
@@ -27,7 +27,7 @@ def _valid_pair(name: str, value: str) -> bool:
 
 
 def _parse_cookie_header(text: str) -> list[str]:
-    error = "Masukkan cookie dalam format `nama=nilai; nama_lain=nilai`."
+    error = "Enter cookies in the format `NAME=value; OTHER=value`."
     if any(ord(char) < 32 or ord(char) == 127 for char in text):
         raise CookieInputError(error)
     if text[:7].lower() == "cookie:":
@@ -68,18 +68,18 @@ def _parse_netscape_rows(lines: list[str]) -> list[str]:
         rows.append(line)
 
     if not rows:
-        raise CookieInputError("File Netscape tidak berisi cookie YouTube.")
+        raise CookieInputError("The Netscape file contains no YouTube cookies.")
     return rows
 
 
 def parse_youtube_cookies(text: str) -> str:
-    """Normalisasi header Cookie atau file Netscape menjadi cookie jar YouTube."""
+    """Normalize a Cookie header or Netscape file into a YouTube cookie jar."""
     try:
         size = len(text.encode("utf-8"))
     except UnicodeError:
-        raise CookieInputError("Teks cookie tidak valid.") from None
+        raise CookieInputError("Invalid cookie text.") from None
     if size > MAX_COOKIE_FILE_BYTES:
-        raise CookieInputError("File cookie melebihi 64 KiB.")
+        raise CookieInputError("The cookie file exceeds 64 KiB.")
 
     text = text.removeprefix("\ufeff").strip(" ")
     normalized = text.replace("\r\n", "\n")
@@ -94,12 +94,12 @@ def parse_youtube_cookies(text: str) -> str:
 
 
 def write_youtube_cookies(path: Path, text: str, *, download_dir: Path) -> None:
-    """Ganti cookie jar secara atomik dari salinan sementara di direktori yang sama."""
+    """Replace the cookie jar atomically using a temporary file in the same directory."""
     temporary_path = None
     try:
         directory = path.parent.resolve()
         if directory.is_relative_to(download_dir.resolve()):
-            raise CookieInputError("Pilih DATA_DIR di luar folder download untuk menyimpan cookie.")
+            raise CookieInputError("Set DATA_DIR outside the download folder to save cookies.")
         directory.mkdir(parents=True, exist_ok=True)
         try:
             with tempfile.NamedTemporaryFile(
@@ -115,4 +115,4 @@ def write_youtube_cookies(path: Path, text: str, *, download_dir: Path) -> None:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
     except (OSError, RuntimeError):
-        raise CookieInputError("Gagal menyimpan cookie YouTube di DATA_DIR.") from None
+        raise CookieInputError("Could not save YouTube cookies in DATA_DIR.") from None

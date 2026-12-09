@@ -1,4 +1,4 @@
-"""Entry point utama userbot Telegram Mirror."""
+"""Main entry point for the Telegram Mirror Userbot."""
 
 from __future__ import annotations
 
@@ -14,18 +14,18 @@ from .auth import resolve_owner_id
 from .config import Config, ConfigError, ensure_not_root, resolve_aria2_secret, setup_logging
 from .fileserver import FileServer, LinkStore
 from .handlers import AppContext, dispatch_message
-from .magnet_menu import start_magnet_menu
+from .inline_bot import start_inline_bot
 from .mirror import Aria2Client
 from .queue import TaskQueue
 
 
 async def run_bot() -> int:
-    """Muat konfigurasi, jalankan Telethon userbot, antrian tugas, dan tunggu sampai berhenti."""
+    """Load the configuration, start Telethon and the task queue, and wait for shutdown."""
     try:
         ensure_not_root()
         config = Config.load()
     except ConfigError as exc:
-        print(f"[ERROR] Konfigurasi tidak valid: {exc}", file=sys.stderr)
+        print(f"[ERROR] Invalid configuration. {exc}", file=sys.stderr)
         return 1
 
     aria2_secret = resolve_aria2_secret(config)
@@ -41,13 +41,13 @@ async def run_bot() -> int:
         config.download_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         logger.warning(
-            "Belum bisa membuat DOWNLOAD_DIR (%s): %s", config.download_dir, exc
+            "Could not create DOWNLOAD_DIR at %s (%s).", config.download_dir, exc
         )
 
     try:
         from telethon import TelegramClient, events
     except ImportError:
-        logger.error("Telethon belum terpasang. Jalankan pip install -r requirements.txt")
+        logger.error("Install Telethon by running pip install -r requirements.txt.")
         return 1
 
     queue = TaskQueue(
@@ -58,7 +58,7 @@ async def run_bot() -> int:
     )
     recovered = await queue.start()
     if recovered:
-        logger.info("Membersihkan %d tugas terputus dari sesi sebelumnya.", recovered)
+        logger.info("Cleaned up %d interrupted tasks from the previous session.", recovered)
 
     aria2_conf = Path(__file__).resolve().parents[1] / "scripts" / "aria2.conf"
     mirror_client = Aria2Client(
@@ -85,11 +85,11 @@ async def run_bot() -> int:
         retry_delay=5,
     )
 
-    logger.info("Memulai userbot...")
+    logger.info("Starting the userbot...")
     await client.start()
     me = await client.get_me()
     owner_id = resolve_owner_id(config.owner_id, me.id)
-    logger.info("Userbot aktif. Owner ID=%d, prefix='%s'", owner_id, config.cmd_prefix)
+    logger.info("Userbot is running. Owner ID=%d, prefix='%s'", owner_id, config.cmd_prefix)
 
     stop_event = asyncio.Event()
     ctx = AppContext(
@@ -109,7 +109,7 @@ async def run_bot() -> int:
         try:
             await dispatch_message(event, ctx)
         except Exception:
-            logger.exception("Error tidak terduga saat memproses pesan.")
+            logger.exception("Unexpected error while processing a message.")
 
     loop = asyncio.get_running_loop()
     for sig_name in ("SIGINT", "SIGTERM"):
@@ -123,7 +123,7 @@ async def run_bot() -> int:
     client_task = asyncio.create_task(client.run_until_disconnected())
     stop_task = asyncio.create_task(stop_event.wait())
     try:
-        await start_magnet_menu(ctx)
+        await start_inline_bot(ctx)
         done, pending = await asyncio.wait(
             {client_task, stop_task},
             return_when=asyncio.FIRST_COMPLETED,
@@ -131,7 +131,7 @@ async def run_bot() -> int:
         for task in pending:
             task.cancel()
         if stop_task in done:
-            logger.info("Menerima sinyal berhenti, menutup userbot...")
+            logger.info("Received a stop signal. Shutting down the userbot...")
             await client.disconnect()
     finally:
         await queue.stop()
@@ -141,16 +141,16 @@ async def run_bot() -> int:
         await mirror_client.close()
         if client.is_connected():
             await client.disconnect()
-        logger.info("Userbot berhenti.")
+        logger.info("The userbot stopped.")
 
     if ctx.restart_requested:
-        logger.info("Menjalankan ulang proses userbot...")
+        logger.info("Restarting the userbot process...")
         os.execv(sys.executable, [sys.executable, "-m", "bot"])
     return 0
 
 
 def main() -> int:
-    """Wrapper sinkron untuk menjalankan event loop asyncio."""
+    """Run the asyncio event loop from the synchronous entry point."""
     try:
         return asyncio.run(run_bot())
     except KeyboardInterrupt:

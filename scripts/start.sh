@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ "$(id -u)" -eq 0 ]; then
-    echo "[ERROR] Jangan jalankan skrip ini sebagai root." >&2
+    echo "[ERROR] Run this script as a regular user." >&2
     exit 1
 fi
 
@@ -34,9 +34,9 @@ EOF
     ln -sf "${SCRIPT_DIR}/start.sh" "${HOME}/.termux/boot/start-userbot.sh"
     chmod +x "${SCRIPT_DIR}/start.sh"
 
-    echo "[OK] Service runit terpasang di ${USERBOT_SVC}"
-    echo "[OK] Boot script terhubung di ${HOME}/.termux/boot/start-userbot.sh"
-    echo "Catatan: buka ulang Termux agar termux-services aktif, lalu jalankan: sv up userbot"
+    echo "[OK] Installed the runit service at ${USERBOT_SVC}"
+    echo "[OK] Linked the boot script at ${HOME}/.termux/boot/start-userbot.sh"
+    echo "Reopen Termux to start termux-services, then run sv up userbot"
 }
 
 if [ "${1:-}" = "--install-service" ]; then
@@ -44,15 +44,15 @@ if [ "${1:-}" = "--install-service" ]; then
     exit 0
 fi
 
-# Bagian ini dijalankan oleh Termux:Boot saat HP menyala
+# Termux:Boot runs this section when the phone starts.
 if command -v termux-wake-lock >/dev/null 2>&1; then
     termux-wake-lock || true
 fi
 
-# Tunggu sebentar agar storage & jaringan Wi-Fi siap setelah reboot
+# Wait for storage and Wi-Fi to become available after reboot.
 sleep 15
 
-# Aktifkan runsvdir (termux-services) bila belum berjalan
+# Start runsvdir (termux-services) if needed.
 if [ -d "${USERBOT_SVC}" ] && command -v runsvdir >/dev/null 2>&1; then
     if ! pgrep -f "runsvdir -P ${SERVICE_ROOT}" >/dev/null 2>&1; then
         nohup runsvdir -P "${SERVICE_ROOT}" >/dev/null 2>&1 &
@@ -62,7 +62,7 @@ if [ -d "${USERBOT_SVC}" ] && command -v runsvdir >/dev/null 2>&1; then
         sv up userbot || true
     fi
 else
-    # Fallback jika termux-services belum dikonfigurasi
+    # Start the bot directly on systems without termux-services configured.
     cd "${PROJECT_DIR}"
     if [ -x "${PROJECT_DIR}/.venv/bin/python" ]; then
         nohup "${PROJECT_DIR}/.venv/bin/python" -m bot >/dev/null 2>&1 &

@@ -1,14 +1,16 @@
-"""Pengujian unit untuk Tahap 1: Fondasi (config, auth, storage, handlers)."""
+"""Stage 1 tests for configuration, authentication, storage, and command handlers."""
 
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -16,12 +18,13 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from bot.auth import is_owner, resolve_owner_id
 from bot.config import Config, ConfigError, setup_logging
-from bot.handlers import AppContext, dispatch_message, parse_command
+from bot.handlers import AppContext, MessageNotModifiedError, dispatch_message, parse_command
+from bot.inline_bot import start_inline_bot
 from bot.storage import format_bytes, get_storage_info
 
 
 class FakeEvent:
-    """Mock event Telethon untuk pengujian perintah userbot."""
+    """Mock Telethon event for testing userbot commands."""
 
     def __init__(self, sender_id: int, raw_text: str) -> None:
         self.sender_id = sender_id
@@ -97,7 +100,7 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
     def test_parse_command(self) -> None:
         self.assertEqual(parse_command(".ping", "."), ("ping", ""))
         self.assertEqual(parse_command("  .yt https://youtu.be/abc 720 ", "."), ("yt", "https://youtu.be/abc 720"))
-        self.assertIsNone(parse_command("halo dunia", "."))
+        self.assertIsNone(parse_command("hello world", "."))
         self.assertIsNone(parse_command(".", "."))
 
     def test_storage_info_and_log_redaction(self) -> None:
@@ -110,7 +113,7 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(format_bytes(1024), "1.00 KB")
 
             logger = setup_logging(tmp_path, level="INFO", secrets_to_redact=["supersecret_hash"])
-            logger.info("Mencoba koneksi dengan hash supersecret_hash ke Telegram")
+            logger.info("Connecting to Telegram with hash supersecret_hash")
             for handler in list(logger.handlers):
                 handler.flush()
                 handler.close()
@@ -132,7 +135,7 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
             )
             ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic() - 10)
 
-            # Pesan dari non-owner harus diabaikan tanpa edit
+            # Ignore messages from other accounts.
             non_owner_evt = FakeEvent(sender_id=99, raw_text=".ping")
             handled = await dispatch_message(non_owner_evt, ctx)
             self.assertFalse(handled)
@@ -155,10 +158,120 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
             sys_evt = FakeEvent(sender_id=42, raw_text=".sys")
             self.assertTrue(await dispatch_message(sys_evt, ctx))
             self.assertEqual(len(sys_evt.edits), 1)
-            self.assertIn("Status Sistem", sys_evt.edits[0])
+            self.assertIn("System Status", sys_evt.edits[0])
             self.assertIn("Storage:", sys_evt.edits[0])
-            self.assertIn("CPU:", sys_evt.edits[0])
-            self.assertIn("Layanan:", sys_evt.edits[0])
+            self.assertIn("CPU cores:", sys_evt.edits[0])
+            self.assertIn("Services:", sys_evt.edits[0])
+
+    async def test_help_replies_with_inline_menu_and_falls_back_to_text(self) -> None:
+        cfg = Config.load(environ={"API_ID": "123", "API_HASH": "hash", "CMD_PREFIX": "!"})
+        chat = object()
+        result = SimpleNamespace(click=AsyncMock())
+        client = SimpleNamespace(inline_query=AsyncMock(return_value=[result]))
+        ctx = AppContext(
+            config=cfg, owner_id=42, started_at=time.monotonic(), client=client, magnet_menu_username="menu_bot",
+        )
+        event = FakeEvent(sender_id=42, raw_text="!help")
+        event.id = 5
+        event.get_input_chat = AsyncMock(return_value=chat)
+
+        self.assertTrue(await dispatch_message(event, ctx))
+        client.inline_query.assert_awaited_once_with("menu_bot", "help", entity=chat)
+        result.click.assert_awaited_once_with(entity=chat, reply_to=event.id)
+        self.assertEqual(event.edits, [])
+
+        result.click.side_effect = RuntimeError("Inline messages are restricted")
+        with self.assertLogs("userbot.handlers", level="WARNING"):
+            self.assertTrue(await dispatch_message(event, ctx))
+        self.assertEqual(len(event.edits), 1)
+        for command in ("!sys", "!yt", "!mirror", "!history", "!link"):
+            self.assertIn(command, event.edits[0])
+
+    async def test_companion_bot_routes_help_categories_and_checks_owner(self) -> None:
+        cfg = Config.load(environ={
+            "API_ID": "123", "API_HASH": "hash", "CMD_PREFIX": "!", "MAGNET_MENU_BOT_TOKEN": "456:fake",
+        })
+        ctx = AppContext(config=cfg, owner_id=42, self_id=43, started_at=time.monotonic())
+        handlers = {}
+
+        def on(event):
+            name, pattern = event
+
+            def register(handler):
+                handlers[name] = (re.compile(pattern), handler)
+                return handler
+
+            return register
+
+        companion = SimpleNamespace(
+            on=on,
+            start=AsyncMock(),
+            get_me=AsyncMock(return_value=SimpleNamespace(id=456, bot=True, username="menu_bot")),
+        )
+        telethon = SimpleNamespace(
+            TelegramClient=Mock(return_value=companion),
+            Button=SimpleNamespace(inline=lambda label, data: (label, data.encode("ascii"))),
+            events=SimpleNamespace(
+                InlineQuery=lambda pattern: ("query", pattern),
+                CallbackQuery=lambda pattern: ("button", pattern),
+                NewMessage=lambda pattern: ("start", pattern),
+            ),
+        )
+        errors = SimpleNamespace(MessageNotModifiedError=MessageNotModifiedError)
+
+        with patch.dict(sys.modules, {"telethon": telethon, "telethon.errors": errors}):
+            await start_inline_bot(ctx)
+            query_pattern, query_handler = handlers["query"]
+            button_pattern, button_handler = handlers["button"]
+            match = query_pattern.fullmatch("help")
+            self.assertIsNotNone(match)
+            self.assertEqual(query_pattern.fullmatch("magnet:abc123")[1], "abc123")
+            self.assertIsNotNone(button_pattern.match(b"magnet:abc123:page:0:1"))
+
+            outsider = SimpleNamespace(sender_id=42, pattern_match=match, answer=AsyncMock())
+            await query_handler(outsider)
+            outsider.answer.assert_awaited_once_with([], cache_time=0, private=True)
+
+            result = object()
+            article = Mock(return_value=result)
+            query = SimpleNamespace(
+                sender_id=43, pattern_match=match, builder=SimpleNamespace(article=article), answer=AsyncMock(),
+            )
+            await query_handler(query)
+            query.answer.assert_awaited_once_with([result], cache_time=0, private=True)
+            overview = article.call_args.kwargs
+            buttons = [row[0] for row in overview["buttons"]]
+
+            async def press(data, sender_id=42):
+                self.assertIsNotNone(button_pattern.match(data))
+                event = SimpleNamespace(sender_id=sender_id, data=data, answer=AsyncMock(), edit=AsyncMock())
+                await button_handler(event)
+                return event
+
+            categories = {
+                "System": "`!sys`",
+                "YouTube & Media": "`!yt <url> [resolution]`",
+                "Mirror & Storage": "`!mirror <url|magnet>`",
+                "Tasks": "`!history [count]`",
+                "Direct Links": "`!unlink <id>`",
+            }
+            self.assertEqual([label for label, _ in buttons], list(categories))
+            for label, data in buttons:
+                category = await press(data)
+                category.answer.assert_awaited_once_with()
+                self.assertIn(categories[label], category.edit.await_args.args[0])
+                self.assertEqual(category.edit.await_args.kwargs["buttons"], [[("Back", b"help:overview")]])
+
+            back = await press(b"help:overview")
+            back.edit.assert_awaited_once_with(overview["text"], buttons=overview["buttons"])
+
+            denied = await press(buttons[0][1], sender_id=7)
+            denied.answer.assert_awaited_once_with("Only the userbot owner can use this menu.", alert=True)
+            denied.edit.assert_not_awaited()
+
+            invalid = await press(b"help:missing")
+            invalid.answer.assert_awaited_once_with("This help menu button is unavailable.", alert=True)
+            invalid.edit.assert_not_awaited()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Pengujian unit untuk Tahap 4: File server, token TTL, HTTP Range, anti-traversal, dan .link."""
+"""Stage 4 tests for the file server, token expiration, HTTP Range, path validation, and .link."""
 
 from __future__ import annotations
 
@@ -56,23 +56,23 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
             store = LinkStore(tmp_path / "state.db", dl_dir)
             entry = store.create_link(sample, ttl_hours=24.0)
 
-            # Token valid + nama cocok
+            # A valid token and matching filename resolve to the file.
             self.assertEqual(store.resolve_request(entry.token, "film.mkv"), sample.resolve())
 
-            # Token salah -> None (404)
-            self.assertIsNone(store.resolve_request("token-ngawur", "film.mkv"))
-            # Nama file berbeda -> None (404)
-            self.assertIsNone(store.resolve_request(entry.token, "lain.mkv"))
-            # Path traversal -> None (404)
+            # Reject an invalid token.
+            self.assertIsNone(store.resolve_request("invalid-token", "film.mkv"))
+            # Reject a mismatched filename.
+            self.assertIsNone(store.resolve_request(entry.token, "other.mkv"))
+            # Reject path traversal.
             self.assertIsNone(store.resolve_request(entry.token, "../outside.txt"))
             self.assertIsNone(store.resolve_request(entry.token, "%2e%2e/outside.txt"))
 
-            # File di luar DOWNLOAD_DIR ditolak saat membuat link
+            # Reject files outside DOWNLOAD_DIR when creating links.
             self.assertFalse(is_path_within_dir(outside, dl_dir))
             with self.assertRaises(ValueError):
                 store.create_link(outside, ttl_hours=24.0)
 
-            # Link kedaluwarsa ditolak
+            # Reject expired links.
             expired_entry = store.create_link(sample, ttl_hours=0.000001)
             time.sleep(0.02)
             self.assertIsNone(store.resolve_request(expired_entry.token, "film.mkv"))
@@ -107,9 +107,9 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
             tmp_path = Path(tmp)
             dl_dir = tmp_path / "dl"
             dl_dir.mkdir()
-            existing = dl_dir / "arsip.zip"
+            existing = dl_dir / "archive.zip"
             existing.write_bytes(b"zipdata")
-            quoted = dl_dir / "arsip lama.zip"
+            quoted = dl_dir / "old archive.zip"
             quoted.write_bytes(b"zipdata")
             downloaded = dl_dir / "remote.iso"
             downloaded.write_bytes(b"isodata")
@@ -144,26 +144,26 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
             )
 
             try:
-                # 1. File sudah ada
-                evt1 = FakeEvent(sender_id=42, raw_text=".link arsip.zip")
+                # Create a link for an existing file.
+                evt1 = FakeEvent(sender_id=42, raw_text=".link archive.zip")
                 await dispatch_message(evt1, ctx)
                 self.assertTrue(evt1.edits)
                 self.assertIn("https://dl.example.com/", evt1.edits[-1])
-                self.assertIn("/arsip.zip", evt1.edits[-1])
-                self.assertIn("12 jam", evt1.edits[-1])
+                self.assertIn("/archive.zip", evt1.edits[-1])
+                self.assertIn("Valid for `12h`", evt1.edits[-1])
 
-                # Nama file dengan spasi, TTL per link, dan pencabutan melalui perintah.
-                custom = FakeEvent(sender_id=42, raw_text='.link "arsip lama.zip" --ttl 30m')
+                # Test filenames with spaces, a custom TTL, and command-based revocation.
+                custom = FakeEvent(sender_id=42, raw_text='.link "old archive.zip" --ttl 30m')
                 before = time.time()
                 await dispatch_message(custom, ctx)
                 after = time.time()
-                self.assertIn("/arsip%20lama.zip", custom.edits[-1])
+                self.assertIn("/old%20archive.zip", custom.edits[-1])
                 active_links = store.list_active(limit=5)
                 entry = next(link for link in active_links if link.filename == quoted.name)
                 self.assertGreaterEqual(entry.expires_at, before + 1800)
                 self.assertLessEqual(entry.expires_at, after + 1800)
 
-                invalid = FakeEvent(sender_id=42, raw_text=".link arsip.zip --ttl 0h")
+                invalid = FakeEvent(sender_id=42, raw_text=".link archive.zip --ttl 0h")
                 await dispatch_message(invalid, ctx)
                 self.assertIn("ttl", invalid.edits[-1].lower())
                 self.assertEqual(store.list_active(limit=5), active_links)
@@ -175,7 +175,7 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await dispatch_message(unlink, ctx))
                 self.assertIsNone(store.resolve_request(entry.token, quoted.name))
 
-                # Download remote lalu buat link dengan TTL khusus.
+                # Download a remote file and create a link with a custom TTL.
                 evt2 = FakeEvent(sender_id=42, raw_text=".link https://example.com/remote.iso --ttl 2h")
                 aria2_download = AsyncMock(return_value=downloaded)
                 before = time.time()

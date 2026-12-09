@@ -1,4 +1,4 @@
-"""Pengujian unit untuk Tahap 2: YouTube, progress, antrian, dan upload."""
+"""Stage 2 tests for YouTube, progress reporting, task queues, and uploads."""
 
 from __future__ import annotations
 
@@ -76,9 +76,9 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
         snap3 = ProgressSnapshot("download", "video.mp4", 2048, 2048, speed=512, eta=0)
 
         self.assertTrue(await reporter.update(snap1))
-        # Update berikutnya dalam < 5 detik harus di-throttle
+        # Skip the next edit inside the five-second interval.
         self.assertFalse(await reporter.update(snap2))
-        # force=True tetap boleh edit
+        # force=True allows the edit immediately.
         self.assertTrue(await reporter.update(snap3, force=True))
         self.assertEqual(len(edits), 2)
         formatted = format_progress_message("abc123", snap1)
@@ -100,7 +100,7 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_metadata_preview_simulates_and_reads_video_formats(self) -> None:
         output = b'''{
-            "title": "Video contoh",
+            "title": "Sample video",
             "duration": 90.5,
             "formats": [
                 {"height": 720}, {"height": 360}, {"height": 720},
@@ -115,7 +115,7 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--simulate", spawn.await_args.args)
         self.assertIn("--no-playlist", spawn.await_args.args)
         self.assertEqual(spawn.await_args.args[-2:], ("--", url))
-        self.assertEqual(metadata["title"], "Video contoh")
+        self.assertEqual(metadata["title"], "Sample video")
         self.assertEqual(media_duration(metadata), 90.5)
         self.assertEqual(available_video_heights(metadata), [360, 720])
         self.assertEqual(available_video_heights({"height": 1280}), [1280])
@@ -157,7 +157,7 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await dispatch_message(event, ctx))
                 self.assertFalse(await dispatch_message(outsider, ctx))
                 self.assertEqual(outsider.edits, [])
-                for invalid in ("contoh", "https://youtube.com/playlist?list=PL123"):
+                for invalid in ("example", "https://youtube.com/playlist?list=PL123"):
                     rejected = FakeEvent(sender_id=42, raw_text=f".info {invalid}")
                     self.assertTrue(await dispatch_message(rejected, ctx))
                     self.assertTrue(rejected.edits)
@@ -167,12 +167,12 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
                 reply.assert_awaited_once_with("", file=photo)
 
                 text = event.edits[-1]
-                reply.side_effect = RuntimeError("Telegram gagal mengambil gambar")
+                reply.side_effect = RuntimeError("Telegram could not fetch the image")
                 with self.assertLogs("userbot.handlers", level="WARNING"):
                     self.assertTrue(await dispatch_message(event, ctx))
                 self.assertEqual(event.edits[-1], text)
 
-            for expected in ("Video demo", "2m 5d", "360p", "720p"):
+            for expected in ("Video demo", "2m 5s", "360p", "720p"):
                 self.assertIn(expected, event.edits[-1])
 
     async def test_cookie_updates_saved_messages_and_uses_managed_file(self) -> None:
@@ -194,7 +194,7 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
             managed = cfg.data_dir / "youtube-cookies.txt"
             self.assertEqual(cfg.active_ytdlp_cookies_file, fallback)
 
-            first = FakeEvent(42, ".cookie NAMA=initial-demo; OTHER=value==", chat_id=42)
+            first = FakeEvent(42, ".cookie NAME=initial-demo; OTHER=value==", chat_id=42)
             self.assertTrue(await dispatch_message(first, ctx))
             self.assertTrue(first.edits)
             self.assertNotIn("initial-demo", " ".join(first.edits))
@@ -204,12 +204,12 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
             jar.load(ignore_discard=True, ignore_expires=True)
             self.assertEqual(
                 {cookie.name: cookie.value for cookie in jar},
-                {"NAMA": "initial-demo", "OTHER": "value=="},
+                {"NAME": "initial-demo", "OTHER": "value=="},
             )
             original = managed.read_bytes()
             refused = (
-                FakeEvent(42, ".cookie NAMA=wrong-chat", chat_id=100),
-                FakeEvent(7, ".cookie NAMA=wrong-account", chat_id=7),
+                FakeEvent(42, ".cookie NAME=wrong-chat", chat_id=100),
+                FakeEvent(7, ".cookie NAME=wrong-account", chat_id=7),
                 FakeEvent(42, ".cookie invalid", chat_id=42),
             )
             for event in refused:
@@ -217,10 +217,10 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(managed.read_bytes(), original)
 
             wrong_self = AppContext(config=cfg, owner_id=42, started_at=time.monotonic(), self_id=7)
-            await dispatch_message(FakeEvent(42, ".cookie NAMA=wrong-self-id", chat_id=42), wrong_self)
+            await dispatch_message(FakeEvent(42, ".cookie NAME=wrong-self-id", chat_id=42), wrong_self)
             self.assertEqual(managed.read_bytes(), original)
 
-            update = FakeEvent(42, ".cookie NAMA=rotated-demo", chat_id=42)
+            update = FakeEvent(42, ".cookie NAME=rotated-demo", chat_id=42)
             self.assertTrue(await dispatch_message(update, ctx))
             self.assertTrue(update.edits)
             self.assertNotIn("rotated-demo", " ".join(update.edits))
@@ -232,7 +232,7 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
             async def inspect_with_cookies(_url, *, cookies_file):
                 active = MozillaCookieJar(str(cookies_file))
                 active.load(ignore_discard=True, ignore_expires=True)
-                self.assertEqual({cookie.name: cookie.value for cookie in active}, {"NAMA": "rotated-demo"})
+                self.assertEqual({cookie.name: cookie.value for cookie in active}, {"NAME": "rotated-demo"})
                 return {"title": "Video demo"}
 
             preview = FakeEvent(42, f".info {url}", chat_id=42)
@@ -255,7 +255,7 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
             ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic(), self_id=42)
             contents = (
                 b"# Netscape HTTP Cookie File\n"
-                b".youtube.com\tTRUE\t/\tTRUE\t0\tNAMA\tfixture-document\n"
+                b".youtube.com\tTRUE\t/\tTRUE\t0\tNAME\tfixture-document\n"
             )
             reply = SimpleNamespace(
                 document=object(),
@@ -271,10 +271,10 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("fixture-document", " ".join(event.edits))
             jar = MozillaCookieJar(str(cfg.active_ytdlp_cookies_file))
             jar.load(ignore_discard=True, ignore_expires=True)
-            self.assertEqual({cookie.name: cookie.value for cookie in jar}, {"NAMA": "fixture-document"})
+            self.assertEqual({cookie.name: cookie.value for cookie in jar}, {"NAME": "fixture-document"})
 
     async def test_download_media_keeps_progress_enabled(self) -> None:
-        """Progress yt-dlp harus tetap dicetak walau `--print` mematikan mode normal."""
+        """yt-dlp must still report progress when `--print` enables quiet mode."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake = tmp_path / "fake_ytdlp.py"
@@ -438,16 +438,16 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
                 status_text = queue.format_status_text()
                 self.assertIn(t1.id, status_text)
                 self.assertIn(t2.id, status_text)
-                self.assertEqual(t2.status, "antri")
+                self.assertEqual(t2.status, "queued")
 
                 ok, msg = await queue.cancel(t1.id)
                 self.assertTrue(ok)
-                self.assertIn("dibatalkan", msg)
+                self.assertIn("cancelled", msg)
                 self.assertTrue(hook_called)
                 self.assertFalse((tmp_path / "tmp" / t1.id).exists())
 
                 await asyncio.sleep(0.05)
-                self.assertEqual(t2.status, "selesai")
+                self.assertEqual(t2.status, "completed")
             finally:
                 await queue.stop()
 
@@ -503,7 +503,7 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.1)
 
                 self.assertEqual(len(client.sent), 1)
-                self.assertTrue(any("Selesai" in e for e in evt.edits))
+                self.assertTrue(any("Completed task" in e for e in evt.edits))
                 self.assertFalse((dl_dir / "sample.mp4").exists())
             finally:
                 await queue.stop()
@@ -527,7 +527,7 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
             archive.write_bytes(b"archive")
             video_url = "https://youtu.be/demo"
             archive_url = "https://example.com/archive.zip"
-            event = FakeEvent(42, f".batch\n{video_url}\nbukan-url\n{video_url}\n{archive_url}")
+            event = FakeEvent(42, f".batch\n{video_url}\ninvalid-url\n{video_url}\n{archive_url}")
             queue = TaskQueue(cfg.db_path, cfg.temp_dir, max_concurrent=1)
             client = FakeClient()
             mirror = Aria2Client(port=6800, secret="unused", download_dir=cfg.download_dir)
@@ -548,18 +548,18 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mirror_download.await_args.kwargs["uri"], archive_url)
 
                 summary = event.edits[-1]
-                self.assertIn("2/4 URL masuk antrian", summary)
-                self.assertIn("format URL tidak valid", summary)
-                self.assertIn("duplikat", summary)
+                self.assertIn("2/4 URLs queued", summary)
+                self.assertIn("invalid URL", summary)
+                self.assertIn("skipped duplicate", summary)
                 self.assertEqual(len(event.replies), 2)
                 history = {row["kind"]: row for row in queue.list_history()}
                 self.assertEqual(set(history), {"yt", "mirror"})
                 self.assertNotEqual(history["yt"]["id"], history["mirror"]["id"])
                 for kind, progress in zip(("yt", "mirror"), event.replies):
                     task = history[kind]
-                    self.assertEqual(task["status"], "selesai")
+                    self.assertEqual(task["status"], "completed")
                     self.assertIn(f"`{task['id']}` (`{kind}`)", summary)
-                    self.assertIn(f"Selesai `{task['id']}`", progress.edits[-1])
+                    self.assertIn(f"Completed task `{task['id']}`", progress.edits[-1])
                 self.assertEqual(len(client.sent), 2)
                 self.assertEqual(
                     {item["reply_to"]: Path(item["file"]).name for item in client.sent},

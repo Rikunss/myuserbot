@@ -1,144 +1,186 @@
-# Userbot Telegram Mirror (Termux Android)
+# Telegram Mirror Userbot for Termux on Android
 
-Userbot Telegram pribadi berbasis Python `asyncio` + Telethon yang berjalan 24/7 di Android (Termux non-root).
+A personal Telegram userbot built with Python `asyncio` and Telethon. It runs around the clock on Android through Termux without root access.
 
-## Fitur & Status Tahap
-- [x] **Tahap 1 — Fondasi**: Konfigurasi `.env`, login Telethon, filter `OWNER_ID`, rotasi log, `.help`, `.ping`, `.sys`, dan `scripts/install_termux.sh`.
-- [x] **Tahap 2 — YouTube**: Antrian tugas, progress bar throttled (maks 1x/5 detik), `.yt`, `.ytaudio`, `.status`, `.cancel`, upload video dengan atribut streaming.
-- [x] **Tahap 3 — Mirror**: Daemon `aria2c`, `.mirror`, `.ls`, `.del`, split file besar, cek `MIN_FREE_GB`.
-- [x] **Tahap 4 — Direct Link**: File server `aiohttp` (`Range`), token per file, TTL, `.link`, panduan Cloudflare Tunnel.
-- [x] **Tahap 5 — Ketahanan 24/7**: Autostart `Termux:Boot`, service `runit`, pemulihan tugas terputus saat startup.
+## Features by Stage
 
-## Instalasi Awal di Termux
-1. Salin folder `userbot/` ke penyimpanan internal Termux (mis. `~/userbot`).
-2. Jalankan skrip instalasi:
+- [x] **Stage 1 — Foundation.** Includes `.env` configuration, Telethon sign-in, the `OWNER_ID` filter, log rotation, `.help`, `.ping`, `.sys`, and `scripts/install_termux.sh`.
+- [x] **Stage 2 — YouTube.** Includes a task queue, progress updates at most once every five seconds, `.yt`, `.ytaudio`, `.status`, `.cancel`, and streamable video uploads.
+- [x] **Stage 3 — Mirror.** Includes the `aria2c` daemon, `.mirror`, `.ls`, `.del`, large-file splitting, and the `MIN_FREE_GB` check.
+- [x] **Stage 4 — Direct Links.** Includes an `aiohttp` file server with HTTP Range support, per-file tokens with expiration, `.link`, and Cloudflare Tunnel setup.
+- [x] **Stage 5 — 24/7 Operation.** Includes automatic startup through Termux:Boot, a `runit` service, and interrupted-task recovery on startup.
+
+## Initial Termux Setup
+
+1. Copy the `userbot/` folder to Termux's internal storage, such as `~/userbot`.
+2. Run the installation script.
+
    ```bash
    cd ~/userbot
    chmod +x scripts/install_termux.sh
    ./scripts/install_termux.sh
    ```
-3. Edit `.env` dan isi `API_ID` serta `API_HASH` dari https://my.telegram.org. Sesuaikan `DOWNLOAD_DIR` (mis. `~/storage/external-1/dl` untuk microSD).
 
-## Uji Manual Tahap 1
-1. Jalankan userbot dari direktori `userbot/`:
+3. Get `API_ID` and `API_HASH` from https://my.telegram.org and put them in `.env`. Set `DOWNLOAD_DIR` to the desired location, such as `~/storage/external-1/dl` for a microSD card.
+
+## Stage 1 Manual Test
+
+1. Start the userbot from the `userbot/` directory.
+
    ```bash
    source .venv/bin/activate
    python -m bot
    ```
-2. Masukkan nomor HP dan kode OTP Telegram saat login pertama kali. Pastikan file session terbuat di `DATA_DIR` (default `~/.userbot/userbot.session`).
-3. Dari akun pemilik (mis. di **Saved Messages**), kirim:
-   - `.help` → pesan berubah menjadi daftar perintah.
-   - `.ping` → pesan berubah menjadi `Pong! <angka> ms`.
-   - `.sys` → pesan menampilkan uptime, sisa storage internal & SD card, RAM + Bot RSS, dan baterai (jika Termux:API terpasang).
-4. Dari akun Telegram **lain**, kirim `.ping` ke akun userbot → pastikan tidak ada balasan atau edit apa pun (diabaikan).
-5. Periksa `~/.userbot/userbot.log` → pastikan tidak ada `API_HASH` atau session string di log.
 
-## Uji Manual Tahap 2
-1. Kirim `.yt <url_video_720p_sekitar_10_menit>` di Saved Messages:
-   - Pesan berubah menunjukkan progress (nama file, %, ukuran, kecepatan, ETA) dan terupdate maksimal setiap 5 detik.
-   - Setelah selesai, video ter-upload dan dapat langsung diputar (streamable) di Telegram dengan durasi dan resolusi yang sesuai.
-   - Pastikan log/proses tidak melakukan encode ulang video (`ffmpeg` hanya remux `-c copy`).
-2. Kirim `.yt <url_playlist>` → bot menolak dengan pesan bahwa playlist di luar cakupan.
-3. Kirim `.ytaudio <url>` → audio ter-upload apa adanya (`m4a`/`opus`). Kirim `.ytaudio <url> mp3` → ter-upload sebagai `.mp3`.
-4. Kirim beberapa tugas sekaligus (> `MAX_CONCURRENT`), lalu kirim `.status` → tugas aktif dan yang mengantri tampil beserta progress-nya.
-5. Kirim `.cancel <id>` pada tugas yang sedang berjalan → download berhenti seketika dan file parsial di `~/.userbot/tmp/<id>` hilang.
+2. Enter your phone number and Telegram verification code on first sign-in. Confirm that the session file appears in `DATA_DIR` (by default, `~/.userbot/userbot.session`).
+3. Send these commands from the owner's account, for example in **Saved Messages**.
 
-## Uji Manual Tahap 3
-1. Pastikan `DOWNLOAD_DIR` mengarah ke microSD (mis. `~/storage/external-1/dl`) dan masih memiliki ruang >= `MIN_FREE_GB`.
-2. Kirim `.mirror <direct_link_file_3GB>`:
-   - `aria2c` otomatis berjalan lokal (`127.0.0.1:6800`) dengan `--file-allocation=none`.
-   - File terdownload ke SD card, dipecah menjadi `.part001`, `.part002` di `~/.userbot/tmp/<id>` jika > `UPLOAD_LIMIT_MB`, lalu ter-upload ke Telegram.
-3. Kirim `.mirror <magnet_link>` dan tunggu daftar folder. Buka folder dengan `.files <id> folder <nomor>` dan tambahkan nomor halaman di akhir untuk melihat halaman lain. `.files <id> 2` membuka halaman kedua folder utama. Pilih file dengan `.select <id> 1,3-5` atau pilih semuanya dengan `.select <id> all`. aria2 mulai mengunduh setelah pilihan diterima. Gunakan `.cancel <id>` untuk membatalkan saat menunggu pilihan. Jika `AUTO_DELETE=false`, hasil disimpan di `DOWNLOAD_DIR/mirror-<id>`.
-   - Balas pesan berisi file `.torrent` dengan `.mirror` untuk mengunduhnya. Torrent berhenti seeding setelah selesai (`--seed-time=0`).
-4. Uji penyimpanan:
-   - Kirim `.ls` → daftar file di `DOWNLOAD_DIR` beserta ukuran dan sisa ruang tampil.
-   - Kirim `.del <nama_file>` atau `.del all` → file terhapus (path traversal seperti `../` ditolak).
-   - Set `MIN_FREE_GB` lebih besar dari sisa ruang lalu kirim `.mirror <url>` → download langsung ditolak.
+   - `.help` shows category buttons when the companion bot is configured. Open a category and use **Back** to return to the menu. Without inline messages, confirm that `.help` shows the full command list as text.
+   - `.ping` edits the message to show `Pong! <number> ms`.
+   - `.sys` shows uptime, available internal and SD card storage, RAM usage, the bot's RSS, and battery information when Termux:API is installed.
 
-## Tombol navigasi magnet
+4. Send `.ping` to the userbot from a different Telegram account and confirm the command is ignored.
+5. Check `~/.userbot/userbot.log` and confirm that it contains neither the `API_HASH` value nor the session string.
 
-Daftar folder dan tombol muncul sebagai balasan di chat tempat `.mirror <magnet_link>` diketik. Jika belum punya bot pendamping, buat lewat `/newbot` di `@BotFather`. Isi `MAGNET_MENU_BOT_TOKEN` di `.env` dengan token bot pendamping.
+## Stage 2 Manual Test
 
-Aktifkan mode inline sekali lewat `/setinline` di `@BotFather`, pilih bot pendamping, lalu kirim teks petunjuk seperti `Pilih file magnet`. Mulai ulang userbot dari Termux, misalnya dengan `sv restart userbot` jika memakai `termux-services`.
+1. Send `.yt <url>` in Saved Messages using a 720p video about 10 minutes long.
 
-Hanya pemilik userbot yang bisa memakai tombol. Tekan nama folder untuk membuka isinya. Pakai **⬅️** dan **➡️** untuk pindah halaman dan **⬆️ Folder atas** untuk kembali. Ketuk file untuk menandai pilihan, lalu tekan **Unduh pilihan**. Di chat yang membatasi pesan inline, daftar teks muncul dengan petunjuk `.files` dan `.select`.
+   - The message shows the filename, percentage, size, speed, and ETA and updates at most once every five seconds.
+   - After the upload, Telegram can play the video immediately with the expected duration and resolution.
+   - Confirm that FFmpeg remuxes the video with `-c copy`, which preserves the original encoding.
 
-## Setup Cloudflare Tunnel (untuk Direct Link di Balik CGNAT)
-### Opsi A: Quick Tunnel (cepat, URL acak tiap restart)
+2. Send `.yt <playlist_url>` and confirm the bot reports that playlists are unsupported.
+3. Send `.ytaudio <url>` to get the original audio (`m4a` or `opus`). Send `.ytaudio <url> mp3` to get an `.mp3` file.
+4. Submit more than `MAX_CONCURRENT` tasks, then send `.status`. Confirm it shows active and queued tasks with their progress.
+5. Send `.cancel <id>` for a running task. Confirm that the download stops immediately and that the partial files in `~/.userbot/tmp/<id>` are removed.
+
+## Stage 3 Manual Test
+
+1. Confirm that `DOWNLOAD_DIR` points to the microSD card, for example `~/storage/external-1/dl`, and has at least `MIN_FREE_GB` of free space.
+2. Send `.mirror <direct_url_to_3gb_file>`.
+
+   - `aria2c` starts automatically on `127.0.0.1:6800` with `--file-allocation=none`.
+   - The bot downloads the file to the SD card. If it exceeds `UPLOAD_LIMIT_MB`, the bot splits it into `.part001`, `.part002`, and so on in `~/.userbot/tmp/<id>` before uploading the parts to Telegram.
+
+3. Send `.mirror <magnet_link>` and wait for the folder list. Open a folder with `.files <id> folder <number>` and add a page number at the end to browse other pages. Use `.files <id> 2` to open the second page of the root folder. Select files with `.select <id> 1,3-5` or select everything with `.select <id> all`. aria2 starts the download once it receives your selection. Use `.cancel <id>` to cancel while the bot waits for your selection. If `AUTO_DELETE=false`, the bot keeps the files in `DOWNLOAD_DIR/mirror-<id>`.
+
+   - Reply to a message containing a `.torrent` file with `.mirror` to download it. aria2 stops seeding after the download finishes (`--seed-time=0`).
+
+4. Test storage commands.
+
+   - Send `.ls` and confirm it lists the files in `DOWNLOAD_DIR`, their sizes, and the free space.
+   - Send `.del <filename>` or `.del all` and confirm the bot deletes the requested files. The bot rejects path traversal such as `../`.
+   - Set `MIN_FREE_GB` higher than the available space, then send `.mirror <url>`. Confirm the bot declines the download immediately.
+
+## Inline Help and Magnet File Selection
+
+The `.help` menu and magnet file picker use the same companion bot. To set one up, create a bot with `/newbot` in `@BotFather` and put its token in `MAGNET_MENU_BOT_TOKEN` in `.env`.
+
+Enable inline mode by sending `/setinline` to `@BotFather`, choosing the companion bot, and entering a prompt such as `Open a userbot menu`. Restart the userbot from Termux with `sv restart userbot` if you use `termux-services`.
+
+Both menus appear as replies in the chat where the owner sends the command. The owner can tap a category in `.help` to view command syntax and descriptions, then tap **Back** to browse another category. The full command list is available as text when inline messages are unavailable.
+
+For `.mirror <magnet_link>`, tap a folder name to open it. Use **⬅️** and **➡️** to change pages and **⬆️ Parent folder** to go up one level. Tap the files you want, then tap **Download selected files**. In chats that restrict inline messages, the bot shows a text list with `.files` and `.select` instructions.
+
+## Cloudflare Tunnel Setup for Direct Links Behind CGNAT
+
+### Option A — Quick Tunnel with a New URL on Each Restart
+
 ```bash
 cloudflared tunnel --url http://127.0.0.1:8080
 ```
-Salin URL `https://xxxx.trycloudflare.com` ke `PUBLIC_BASE_URL` di `.env`, lalu restart bot.
 
-### Opsi B: Named Tunnel (domain tetap, disarankan untuk 24/7)
-1. Login Cloudflare: `cloudflared tunnel login`
-2. Buat tunnel: `cloudflared tunnel create userbot-dl`
-3. Arahkan DNS: `cloudflared tunnel route dns userbot-dl dl.domainkamu.com`
-4. Buat `~/.cloudflared/config.yml`:
+Copy the `https://xxxx.trycloudflare.com` URL into `PUBLIC_BASE_URL` in `.env`, then restart the bot.
+
+### Option B — Named Tunnel with a Fixed Domain
+
+Use a named tunnel for 24/7 operation.
+
+1. Sign in to Cloudflare with `cloudflared tunnel login`.
+2. Create the tunnel with `cloudflared tunnel create userbot-dl`.
+3. Set up the DNS route with `cloudflared tunnel route dns userbot-dl dl.example.com`.
+4. Create `~/.cloudflared/config.yml`.
+
    ```yaml
    tunnel: <TUNNEL_UUID>
    credentials-file: /data/data/com.termux/files/home/.cloudflared/<TUNNEL_UUID>.json
    ingress:
-     - hostname: dl.domainkamu.com
+     - hostname: dl.example.com
        service: http://127.0.0.1:8080
      - service: http_status:404
    ```
-5. Set `PUBLIC_BASE_URL=https://dl.domainkamu.com` di `.env`.
-6. Jalankan tunnel: `cloudflared tunnel run userbot-dl`.
 
-## Uji Manual Tahap 4
-1. Pastikan file server dan `cloudflared` berjalan, serta `PUBLIC_BASE_URL` sudah diisi di `.env`.
-2. Kirim `.link <url>` (atau `.link <nama_file_yang_ada>`). Bot mengembalikan URL berbentuk `https://.../token/nama-file` tanpa upload ke Telegram.
-3. Dari jaringan lain (mis. data seluler), uji download dan resume:
+5. Set `PUBLIC_BASE_URL=https://dl.example.com` in `.env`.
+6. Start the tunnel with `cloudflared tunnel run userbot-dl`.
+
+## Stage 4 Manual Test
+
+1. Confirm that the file server and `cloudflared` are running and that `PUBLIC_BASE_URL` is set in `.env`.
+2. Send `.link <url>` or `.link <existing_filename>`. The bot returns a URL like `https://.../token/filename` without uploading the file to Telegram.
+3. Test downloads and resuming from another network, such as mobile data.
+
    ```bash
-   curl -I "https://dl.domainkamu.com/<token>/<nama-file>"
-   curl -C - -O "https://dl.domainkamu.com/<token>/<nama-file>"
+   curl -I "https://dl.example.com/<token>/<filename>"
+   curl -C - -O "https://dl.example.com/<token>/<filename>"
    ```
-   Pastikan server merespons `Accept-Ranges: bytes` dan `206 Partial Content` saat resume.
-4. Ubah satu karakter pada `<token>` atau akses `/` → pastikan HTTP status yang kembali adalah `404`.
 
-## Setup Autostart 24/7 (Termux:Boot + termux-services)
-1. Pastikan aplikasi **Termux:Boot** (F-Droid) sudah terpasang dan dibuka minimal sekali, serta optimasi baterai Android untuk **Termux** dan **Termux:Boot** diatur ke **Unrestricted / Tidak dibatasi**.
-2. Daftarkan service `runit` dan skrip boot (non-root):
+   Confirm the server returns `Accept-Ranges: bytes` and responds with `206 Partial Content` when resuming.
+
+4. Change one character in `<token>` or access `/` and confirm that the server returns HTTP `404`.
+
+## 24/7 Autostart with Termux:Boot and termux-services
+
+1. Install **Termux:Boot** from F-Droid and open it at least once. Set Android battery usage to **Unrestricted** for both **Termux** and **Termux:Boot**.
+2. Install the `runit` service and boot script from a regular user session.
+
    ```bash
    cd ~/userbot
    chmod +x scripts/start.sh
    ./scripts/start.sh --install-service
    ```
-3. Tutup penuh lalu buka ulang Termux agar `termux-services` aktif, kemudian jalankan:
+
+3. Close Termux completely and reopen it to start `termux-services`. Run these commands.
+
    ```bash
    sv up userbot
    sv status userbot
    ```
-   (Opsional) Jika memakai Named Cloudflare Tunnel 24/7, buat juga service `runit` terpisah untuk `cloudflared tunnel run userbot-dl`.
 
-## Uji Manual Tahap 5
-1. Mulai download besar dengan `.mirror <url>`, lalu hentikan paksa proses bot (`kill -9` atau tutup Termux).
-2. Jalankan ulang bot:
-   - Cek `~/.userbot/userbot.log` → tercatat pembersihan tugas terputus.
-   - Cek `~/.userbot/tmp/` dan `DOWNLOAD_DIR` → file parsial tugas yang terputus sudah bersih, sedangkan file lama yang sudah selesai tetap aman.
-3. Reboot HP Android tanpa membuka Termux secara manual:
-   - Tunggu ~30 detik setelah HP menyala.
-   - Kirim `.ping` dan `.sys` ke Saved Messages dari HP/PC lain → bot merespons normal dan siap berjalan 24/7.
+   If you use a named Cloudflare Tunnel around the clock, you can also create a separate `runit` service for `cloudflared tunnel run userbot-dl`.
 
-## Perintah Tambahan (`.sys`, `.speedtest`, `.logs`, `.restart`, `.history`, `.retry`)
-- `.sys` — Menampilkan uptime, versi Python/arsitektur, CPU & load average, storage tergabung, RAM + Bot RSS, baterai (+ suhu bila Termux:API ada), dan status layanan (`tugas`, `aria2`, `FileServer`).
-- `.speedtest` — Mengukur latensi, download (10 MB), dan upload (2 MB) via Cloudflare Speedtest tanpa dependensi tambahan.
-- `.logs [jumlah]` — Membaca hingga 50 baris terakhir dari `DATA_DIR/userbot.log` (default 20 baris).
-- `.restart` — Menutup koneksi secara bersih lalu memulai ulang proses bot.
-- `.history [jumlah]` — Menampilkan riwayat tugas terbaru dari tabel `tasks` di `state.db` (id, jenis, status, waktu, sumber, dan pesan error bila gagal; default 10 baris).
-- `.retry <id>` — Menjalankan ulang tugas berstatus `gagal` atau `dibatalkan` memakai sumber yang tersimpan di kolom `retry_cmd`.
-- Pembersihan riwayat — Baris `tasks` yang sudah selesai (`selesai`/`gagal`/`dibatalkan`) dihapus otomatis setelah `HISTORY_KEEP_DAYS` hari (default 30, isi `0` untuk menyimpan semua). Pembersihan berjalan saat startup dan paling sering sekali per jam.
+## Stage 5 Manual Test
 
-## Pencarian file, direct link, dan unduhan
+1. Start a large download with `.mirror <url>`, then force-stop the bot process with `kill -9` or close Termux.
+2. Start the bot again.
 
-- `.ls [kata kunci] [--sort name|size|date] [--page N]` menampilkan 10 file atau folder per halaman. Pencarian nama mengabaikan huruf besar dan kecil. Urutan bawaan berdasarkan nama, `size` menampilkan yang terbesar dulu, dan `date` yang terakhir diubah. Misalnya, `.ls film --sort size --page 2` membuka halaman kedua hasil pencarian `film`.
-- `.link <url|nama file> [--ttl durasi]` membuat direct link dengan masa berlaku seperti `30m`, `2h`, atau `1d`. Pakai `.link "video liburan.mp4" --ttl 2h` untuk file lokal, atau balas pesan berisi `.torrent` dengan `.link --ttl 1d`. Masa berlaku bawaan mengikuti `LINK_TTL_HOURS`.
-- `.links [halaman]` menampilkan direct link aktif, ID, dan masa berlakunya. Pakai `.unlink <id>` dengan ID dari daftar untuk mencabut akses melalui link itu.
-- `.info <url>` menampilkan judul, durasi, dan resolusi video sebelum unduhan. Thumbnail tampil sebagai foto balasan jika gambar dari sumber bisa dibaca Telegram. Pakai URL satu video, misalnya `.info https://youtu.be/aqz-KE-bpKQ`.
-- `.batch` memasukkan beberapa URL ke antrean. Kirim satu URL per baris, maksimal 10 baris selain baris kosong. URL duplikat dan yang tidak valid dilewati. URL YouTube diproses lewat yt-dlp, sedangkan HTTP(S) lain dan magnet lewat aria2. Tiap tugas punya ID dan progres sendiri serta bisa dikelola dengan `.status`, `.cancel`, dan `.retry`.
+   - Check `~/.userbot/userbot.log` for a message about interrupted-task cleanup.
+   - Check `~/.userbot/tmp/` and `DOWNLOAD_DIR`. The bot should have removed the partial files from the interrupted task and kept completed files.
 
-Kirim contoh berikut dalam satu pesan Telegram.
+3. Reboot the Android phone without opening Termux manually.
+
+   - Wait about 30 seconds after the phone starts.
+   - Send `.ping` and `.sys` in Saved Messages from another phone or a computer. Confirm the bot responds normally.
+
+## Additional Commands
+
+- `.sys` shows uptime, Python version and architecture, CPU and load average, combined storage usage, RAM and the bot's RSS, battery status and temperature where available, and the status of the task queue, aria2, and file server.
+- `.speedtest` measures latency, download speed (10 MB), and upload speed (2 MB) through Cloudflare Speedtest without extra dependencies.
+- `.logs [count]` shows up to 50 lines from the end of `DATA_DIR/userbot.log` (20 by default).
+- `.restart` closes connections cleanly and restarts the bot process.
+- `.history [count]` shows recent tasks from the `tasks` table in `state.db` (10 by default). It includes the ID, type, status, time, source, and any failure message.
+- `.retry <id>` reruns a `failed` or `cancelled` task using the source saved in the `retry_cmd` column.
+- The bot removes `completed`, `failed`, and `cancelled` tasks from history after `HISTORY_KEEP_DAYS` days. The default is 30. Use `0` to keep all history. Cleanup runs at startup and at most once an hour afterward.
+
+## File Search, Direct Links, and Downloads
+
+- `.ls [keyword] [--sort name|size|date] [--page N]` lists 10 files or folders per page. Searches are case-insensitive. The default order is by name. Use `size` for largest first or `date` for most recently modified first. For example, `.ls movie --sort size --page 2` opens the second page of results for `movie`.
+- `.link <url|filename> [--ttl duration]` creates a direct link with a lifetime such as `30m`, `2h`, or `1d`. Use `.link "vacation video.mp4" --ttl 2h` for a local file, or reply to a message with a `.torrent` attachment with `.link --ttl 1d`. The default lifetime comes from `LINK_TTL_HOURS`.
+- `.links [page]` lists active direct links, their IDs, and the time remaining. Use `.unlink <id>` with an ID from the list to revoke a link.
+- `.info <url>` shows the title, duration, and resolution before download. The thumbnail appears as a photo reply if Telegram can fetch it. Use the URL of a single video, for example `.info https://youtu.be/aqz-KE-bpKQ`.
+- `.batch` queues multiple URLs. Send one URL per line, up to 10 nonempty lines. The bot skips duplicate and invalid URLs. It uses yt-dlp for YouTube URLs and aria2 for other HTTP(S) URLs and magnet links. Each task has its own ID and progress message, and you can manage it with `.status`, `.cancel`, and `.retry`.
+
+Send the following in one Telegram message.
 
 ```text
 .batch
@@ -146,15 +188,15 @@ https://youtu.be/aqz-KE-bpKQ
 https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf
 ```
 
-## Video YouTube khusus member
+## Members-Only YouTube Videos
 
-Jalankan `.cookie` di Saved Messages milik akun Telegram yang menjalankan userbot. Pakai cookie akun YouTube yang berlangganan ke channel.
+Run `.cookie` in Saved Messages on the Telegram account that runs the userbot. Use cookies from a YouTube account with a membership to the channel.
 
-- Untuk teks cookie, kirim `.cookie NAMA=nilai; LAIN=nilai`. Awalan `Cookie:` boleh disertakan.
-- Untuk file Netscape, unggah dokumen cookie ke Saved Messages lalu balas dokumen itu dengan `.cookie`. Ukuran file maksimal 64 KiB.
+- For cookie text, send `.cookie NAME=value; OTHER=value`. You can include the `Cookie:` prefix.
+- For a Netscape cookie file, upload it to Saved Messages and reply to the document with `.cookie`. The file size limit is 64 KiB.
 
-Bot mengganti teks perintah dengan status penyimpanan dan menyimpan cookie di `DATA_DIR/youtube-cookies.txt`. Cookie baru dipakai pada permintaan berikutnya tanpa restart. Cek akses dengan `.info <url-video>`, lalu unduh dengan `.yt <url-video>` atau `.ytaudio <url-video>`. Cookie juga dipakai untuk URL YouTube dalam `.batch` dan `.link`, termasuk saat tugas dijalankan ulang dengan `.retry`.
+The bot replaces the command text with a status message and saves the cookies in `DATA_DIR/youtube-cookies.txt`. The next request uses the new cookies without a restart. Check access with `.info <video_url>`, then download with `.yt <video_url>` or `.ytaudio <video_url>`. The bot also uses the cookies for YouTube URLs in `.batch` and `.link`, including tasks rerun with `.retry`.
 
-Jika sesi akun kedaluwarsa, kirim `.cookie` dengan cookie yang baru.
+If the account session expires, run `.cookie` with fresh cookies.
 
-`YTDLP_COOKIES_FILE` di `.env` tetap bisa menunjuk ke file Netscape lokal sebagai cadangan jika file dari `.cookie` belum tersedia. Simpan file lokal di luar `DOWNLOAD_DIR` dengan izin `600` dan mulai ulang proses bot dari Termux setelah mengubah lokasi di `.env`.
+You can set `YTDLP_COOKIES_FILE` in `.env` to a local Netscape cookie file as a fallback when `.cookie` has saved none. Keep the file outside `DOWNLOAD_DIR` with permissions set to `600`. Restart the bot from Termux after changing the location in `.env`.

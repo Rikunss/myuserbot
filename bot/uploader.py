@@ -1,4 +1,4 @@
-"""Upload file ke Telegram dengan atribut video streaming dan penanganan FloodWait."""
+"""Upload files to Telegram with video streaming attributes and FloodWait handling."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from .progress import ProgressReporter, ProgressSnapshot
 try:
     from telethon.errors import FloodWaitError
     from telethon.tl.types import DocumentAttributeVideo
-except ImportError:  # pragma: no cover - fallback saat test tanpa telethon
+except ImportError:  # pragma: no cover - fallback for tests without Telethon
     class FloodWaitError(Exception):
         def __init__(self, seconds: int = 1) -> None:
             self.seconds = seconds
@@ -68,7 +68,7 @@ async def _send_single_file(
 
     def _progress_cb(sent: int, total: int) -> None:
         if cancel_event is not None and cancel_event.is_set():
-            raise asyncio.CancelledError("Upload dibatalkan oleh pengguna.")
+            raise asyncio.CancelledError("Upload cancelled by the user.")
         if reporter is None:
             return
         elapsed = max(0.1, time.monotonic() - started_at)
@@ -93,7 +93,7 @@ async def _send_single_file(
 
     while True:
         if cancel_event is not None and cancel_event.is_set():
-            raise asyncio.CancelledError("Upload dibatalkan oleh pengguna.")
+            raise asyncio.CancelledError("Upload cancelled by the user.")
         try:
             return await client.send_file(
                 chat_id,
@@ -107,7 +107,7 @@ async def _send_single_file(
             )
         except FloodWaitError as exc:
             wait_sec = max(1, int(getattr(exc, "seconds", 1))) + 1
-            logger.warning("FloodWait saat upload, menunggu %d detik.", wait_sec)
+            logger.warning("FloodWait during upload. Waiting %d seconds.", wait_sec)
             await asyncio.sleep(wait_sec)
 
 
@@ -121,12 +121,12 @@ async def upload_files(
     auto_delete: bool = True,
     cancel_event: asyncio.Event | None = None,
 ) -> int:
-    """Upload satu atau beberapa file ke chat Telegram; hapus file jika auto_delete=True."""
+    """Upload files to a Telegram chat and delete them if auto_delete=True."""
     total_parts = len(paths)
     uploaded = 0
     for idx, file_path in enumerate(paths, start=1):
         if cancel_event is not None and cancel_event.is_set():
-            raise asyncio.CancelledError("Upload dibatalkan oleh pengguna.")
+            raise asyncio.CancelledError("Upload cancelled by the user.")
         caption = (
             f"`{file_path.name}` (bagian {idx}/{total_parts})"
             if total_parts > 1
@@ -146,5 +146,5 @@ async def upload_files(
             try:
                 file_path.unlink(missing_ok=True)
             except OSError as exc:
-                logger.warning("Gagal menghapus file %s: %s", file_path, exc)
+                logger.warning("Could not delete file %s (%s).", file_path, exc)
     return uploaded

@@ -1,4 +1,4 @@
-"""Pengujian unit untuk Tahap 3: Mirror aria2, storage checks, .ls, .del, dan split file."""
+"""Stage 3 tests for aria2 mirroring, storage checks, .ls, .del, and file splitting."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             src = tmp_path / "big.bin"
-            # 2.5 MB file, split pada limit 1 MB -> 3 bagian
+            # A 2.5 MB file with a 1 MB limit splits into three parts.
             payload = (b"A" * 1024 * 1024) + (b"B" * 1024 * 1024) + (b"C" * 512 * 1024)
             src.write_bytes(payload)
 
@@ -72,7 +72,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
             dl_dir = tmp_path / "dl"
             dl_dir.mkdir()
             outside = tmp_path / "secret.txt"
-            outside.write_text("jangan hapus", encoding="utf-8")
+            outside.write_text("keep this file", encoding="utf-8")
 
             f1 = dl_dir / "ubuntu.iso"
             f1.write_bytes(b"123456")
@@ -83,7 +83,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
             entries, _ = list_downloads(dl_dir)
             self.assertEqual(len(entries), 2)
 
-            # Path traversal harus ditolak
+            # Reject path traversal.
             self.assertIsNone(resolve_safe_download_path(dl_dir, "../secret.txt"))
             ok_bad, _ = delete_download(dl_dir, "../secret.txt")
             self.assertFalse(ok_bad)
@@ -106,7 +106,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                 ("film B.mkv", 9, 1_700_000_100),
                 ("Film C.mp4", 3, 1_700_000_200),
                 ("Film part.aria2", 20, 1_700_000_300),
-                ("musik.mp3", 15, 1_700_000_400),
+                ("music.mp3", 15, 1_700_000_400),
             ):
                 item = dl_dir / name
                 item.write_bytes(b"x" * size)
@@ -128,7 +128,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
             dl_dir.mkdir()
             for size in range(1, 13):
                 (dl_dir / f"film-{size:02d}.mp4").write_bytes(b"x" * size)
-            (dl_dir / "musik.mp3").write_bytes(b"x" * 100)
+            (dl_dir / "music.mp3").write_bytes(b"x" * 100)
             cfg = Config.load(
                 environ={
                     "API_ID": "123",
@@ -142,13 +142,13 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
             page_two = FakeEvent(sender_id=42, raw_text=".ls FILM --sort size --page 2")
             self.assertTrue(await dispatch_message(page_two, ctx))
             result = page_two.edits[-1]
-            self.assertIn("Halaman 2/2", result)
+            self.assertIn("Page 2/2", result)
             names = [line.split("`")[1] for line in result.splitlines() if line.startswith("• ")]
             self.assertEqual(names, ["film-02.mp4", "film-01.mp4"])
 
             page_three = FakeEvent(sender_id=42, raw_text=".ls FILM --sort size --page 3")
             self.assertTrue(await dispatch_message(page_three, ctx))
-            self.assertIn("Halaman di luar rentang", page_three.edits[-1])
+            self.assertIn("Page out of range", page_three.edits[-1])
 
     async def test_min_free_space_rejects_mirror_when_insufficient(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -159,7 +159,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                     "API_HASH": "hash",
                     "DATA_DIR": str(tmp_path / "data"),
                     "DOWNLOAD_DIR": str(tmp_path / "dl"),
-                    "MIN_FREE_GB": "999999",  # Sengaja lebih besar dari kapasitas disk
+                    "MIN_FREE_GB": "999999",  # Deliberately exceeds the disk capacity.
                 }
             )
             queue = TaskQueue(cfg.db_path, cfg.temp_dir)
@@ -169,7 +169,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
             try:
                 evt = FakeEvent(sender_id=42, raw_text=".mirror https://example.com/file.zip")
                 await dispatch_message(evt, ctx)
-                self.assertTrue(any("Download ditolak" in e for e in evt.edits))
+                self.assertTrue(any("Not enough free space" in e for e in evt.edits))
                 self.assertEqual(queue.get_active_tasks(), [])
             finally:
                 await queue.stop()
@@ -217,7 +217,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(out, final_file)
 
-            # Uji prepare_upload_paths membagi file > UPLOAD_LIMIT_MB
+            # Check that prepare_upload_paths splits files larger than UPLOAD_LIMIT_MB.
             cfg = Config.load(
                 environ={
                     "API_ID": "123",
@@ -239,7 +239,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
 
                 del_evt = FakeEvent(sender_id=42, raw_text=".del distro.iso")
                 await dispatch_message(del_evt, ctx)
-                self.assertIn("Terhapus", del_evt.edits[-1])
+                self.assertIn("Deleted", del_evt.edits[-1])
                 self.assertFalse(final_file.exists())
             finally:
                 await queue.stop()
@@ -279,14 +279,14 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
 
             async def _notify(text: str) -> None:
                 magnet.edits.append(text)
-                if "lewat tombol" in text or "Halaman 1/2" in text:
+                if "Use the buttons" in text or "Page 1/2" in text:
                     listed.set()
 
             async def _rpc(method: str, _params: list) -> str:
                 if method == "aria2.unpause":
                     destination = mirror.add_uri.await_args.args[1] / "archive"
                     destination.mkdir()
-                    # Bagian bersama dari torrent dapat meninggalkan file tetangga.
+                    # Shared torrent pieces can leave neighboring files on disk.
                     for index in (1, 2, 11, 12):
                         (destination / f"file-{index:02}.bin").write_bytes(b"demo")
                 return "OK"
@@ -297,10 +297,10 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                     await dispatch_message(magnet, ctx)
                     await asyncio.wait_for(listed.wait(), timeout=5)
                     task, = queue.get_active_tasks()
-                    self.assertEqual(task.status, "pilih")
+                    self.assertEqual(task.status, "selecting")
                     self.assertEqual(mirror.add_uri.await_args.kwargs, {"pause_metadata": True})
                     self.assertEqual(len(task.tracked_paths), 1)
-                    self.assertIn("lewat tombol", magnet.edits[-1])
+                    self.assertIn("Use the buttons", magnet.edits[-1])
                     client.inline_query.assert_awaited_once_with("mirror_test_bot", f"magnet:{task.id}", entity=chat)
                     inline_menu.click.assert_awaited_once_with(entity=chat, reply_to=magnet.id)
                     mirror.rpc_call.assert_not_awaited()
@@ -308,9 +308,9 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
 
                     for command, expected in (
                         (".ping", "Pong"),
-                        (".status", "pilih file"),
+                        (".status", "selecting files"),
                         (f".files {task.id} 2", "file-11.bin"),
-                        (f".select {task.id} 13", "nomor file yang terdaftar"),
+                        (f".select {task.id} 13", "Choose file numbers from the list"),
                     ):
                         event = FakeEvent(42, command)
                         self.assertTrue(await dispatch_message(event, ctx))
@@ -326,7 +326,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                 ])
                 self.assertEqual([Path(item["file"]).name for item in client.sent],
                                  ["file-01.bin", "file-11.bin", "file-12.bin"])
-                self.assertEqual(task.status, "selesai")
+                self.assertEqual(task.status, "completed")
                 self.assertEqual(ctx.magnet_selections, {})
 
                 listed.clear()
@@ -344,7 +344,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                     inline_menu.click.assert_awaited_once()
                     await dispatch_message(FakeEvent(42, f".cancel {pending.id}"), ctx)
                     await asyncio.wait_for(queue._queue.join(), timeout=5)
-                self.assertEqual(pending.status, "dibatalkan")
+                self.assertEqual(pending.status, "cancelled")
                 self.assertFalse(pending.tracked_paths[0].exists())
                 self.assertEqual(ctx.magnet_selections, {})
                 mirror.force_remove.assert_awaited_with("payload")
@@ -395,21 +395,21 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([row[0][0] for row in folders], ["📁 A", "📁 B"])
 
                 outsider = await _press(folders[0][0], sender_id=7)
-                outsider.answer.assert_awaited_with("Menu ini hanya untuk pemilik userbot.", alert=True)
+                outsider.answer.assert_awaited_with("Only the userbot owner can use this menu.", alert=True)
                 outsider.edit.assert_not_awaited()
 
                 page_one = await _press(folders[0][0])
                 first_text = page_one.edit.await_args.args[0]
-                self.assertIn("Halaman 1/2", first_text)
+                self.assertIn("Page 1/2", first_text)
                 self.assertIn("file-01.bin", first_text)
                 self.assertNotIn("other.bin", first_text)
                 marked = await _press(_button(page_one.edit.await_args.kwargs["buttons"], "☐ 1."))
                 page_two = await _press(_button(marked.edit.await_args.kwargs["buttons"], "➡️"))
                 self.assertIn("file-11.bin", page_two.edit.await_args.args[0])
-                self.assertIn("Dipilih 1 file", page_two.edit.await_args.args[0])
+                self.assertIn("Selected files (1)", page_two.edit.await_args.args[0])
                 back = await _press(_button(page_two.edit.await_args.kwargs["buttons"], "⬅️"))
                 self.assertIn("✅ `1`", back.edit.await_args.args[0])
-                parent = await _press(_button(back.edit.await_args.kwargs["buttons"], "⬆️ Folder atas"))
+                parent = await _press(_button(back.edit.await_args.kwargs["buttons"], "⬆️ Parent folder"))
                 self.assertNotIn("file-01.bin", parent.edit.await_args.args[0])
 
                 text = FakeEvent(42, ".files abc123 folder 1 2")
@@ -417,7 +417,7 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("file-11.bin", text.edits[-1])
                 self.assertFalse(selection.choice.done())
 
-                await _press(_button(parent.edit.await_args.kwargs["buttons"], "Unduh pilihan (1)"))
+                await _press(_button(parent.edit.await_args.kwargs["buttons"], "Download selected files (1)"))
                 self.assertEqual(selection.choice.result(), {1})
                 query.answer.reset_mock()
                 await handle_magnet_query(query, ctx)

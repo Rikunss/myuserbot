@@ -1,4 +1,4 @@
-"""Pengujian unit untuk fitur tambahan: .sys (storage gabungan), .speedtest, .logs, dan .restart."""
+"""Tests for combined storage in .sys, speed tests, logs, restarts, and task history."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ class ExtrasTests(unittest.IsolatedAsyncioTestCase):
     def test_read_log_tail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
-            self.assertIn("belum tersedia", read_log_tail(data_dir))
+            self.assertIn("unavailable", read_log_tail(data_dir))
             log_file = data_dir / "userbot.log"
             log_file.write_text("\n".join(f"line-{i}" for i in range(1, 31)), encoding="utf-8")
             tail = read_log_tail(data_dir, lines=5)
@@ -62,7 +62,7 @@ class ExtrasTests(unittest.IsolatedAsyncioTestCase):
             tmp_path = Path(tmp)
             data_dir = tmp_path / "data"
             data_dir.mkdir()
-            (data_dir / "userbot.log").write_text("2026-12-08 | INFO | bot siap\n", encoding="utf-8")
+            (data_dir / "userbot.log").write_text("2026-12-08 | INFO | bot ready\n", encoding="utf-8")
 
             cfg = Config.load(
                 environ={
@@ -94,19 +94,19 @@ class ExtrasTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("23.4 ms", st_evt.edits[-1])
             self.assertIn("`45.67 Mbps` (`5.44 MiB/s`)", st_evt.edits[-1])
             self.assertIn("`12.34 Mbps` (`1.47 MiB/s`)", st_evt.edits[-1])
-            self.assertIn("Data uji unduh/unggah: `9.54 MiB` / `1.91 MiB`", st_evt.edits[-1])
+            self.assertIn("Data used (download / upload): `9.54 MiB` / `1.91 MiB`", st_evt.edits[-1])
 
             # .logs
             log_evt = FakeEvent(sender_id=42, raw_text=".logs 10")
             self.assertTrue(await dispatch_message(log_evt, ctx))
-            self.assertIn("bot siap", log_evt.edits[-1])
+            self.assertIn("bot ready", log_evt.edits[-1])
 
             # .restart
             rst_evt = FakeEvent(sender_id=42, raw_text=".restart")
             self.assertTrue(await dispatch_message(rst_evt, ctx))
             self.assertTrue(ctx.restart_requested)
             self.assertTrue(stop_event.is_set())
-            self.assertIn("Merestart", rst_evt.edits[-1])
+            self.assertIn("Restarting", rst_evt.edits[-1])
 
     async def test_history_retry_and_prune(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,7 +134,7 @@ class ExtrasTests(unittest.IsolatedAsyncioTestCase):
             )
 
             async def _bad_download(_url, **_kwargs):
-                raise RuntimeError("jaringan putus")
+                raise RuntimeError("network connection lost")
 
             try:
                 with patch("bot.handlers.download_media", side_effect=_bad_download):
@@ -144,28 +144,28 @@ class ExtrasTests(unittest.IsolatedAsyncioTestCase):
                     task_id = ""
                     for _ in range(100):
                         rows = queue.list_history(5)
-                        if rows and rows[0]["status"] == "gagal":
+                        if rows and rows[0]["status"] == "failed":
                             task_id = rows[0]["id"]
                             break
                         await asyncio.sleep(0.02)
-                    self.assertTrue(task_id, "tugas gagal tidak tercatat di riwayat")
+                    self.assertTrue(task_id, "failed task missing from history")
                     self.assertEqual(
                         queue.get_task_row(task_id)["retry_cmd"],
                         "https://youtu.be/abc 480",
                     )
 
-                    # .history menampilkan id, status, dan pesan error
+                    # .history shows task IDs, statuses, and error messages.
                     hist_evt = FakeEvent(sender_id=42, raw_text=".history")
                     self.assertTrue(await dispatch_message(hist_evt, ctx))
                     self.assertIn(task_id, hist_evt.edits[-1])
-                    self.assertIn("gagal", hist_evt.edits[-1])
-                    self.assertIn("jaringan putus", hist_evt.edits[-1])
+                    self.assertIn("failed", hist_evt.edits[-1])
+                    self.assertIn("network connection lost", hist_evt.edits[-1])
                     self.assertIn("retry", hist_evt.edits[-1])
 
-                    # .retry membuat tugas baru dengan sumber yang sama
+                    # .retry creates a new task from the same source.
                     retry_evt = FakeEvent(sender_id=42, raw_text=f".retry {task_id}")
                     self.assertTrue(await dispatch_message(retry_evt, ctx))
-                    self.assertIn("masuk antrian", retry_evt.edits[-1])
+                    self.assertIn("Queued task", retry_evt.edits[-1])
 
                     rows: list[dict] = []
                     for _ in range(100):
@@ -176,26 +176,26 @@ class ExtrasTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(rows), 2)
                     self.assertNotEqual(rows[0]["id"], task_id)
 
-                # .retry untuk id yang tidak ada dan untuk tugas yang belum gagal
+                # .retry rejects unknown IDs and tasks that are still active.
                 unknown_evt = FakeEvent(sender_id=42, raw_text=".retry zzzzzz")
                 await dispatch_message(unknown_evt, ctx)
-                self.assertIn("tidak ada di riwayat", unknown_evt.edits[-1])
+                self.assertIn("was not found in history", unknown_evt.edits[-1])
 
                 active_task = queue.submit("mirror", "https://example.com/big.iso", _noop_runner)
                 active_evt = FakeEvent(sender_id=42, raw_text=f".retry {active_task.id}")
                 await dispatch_message(active_evt, ctx)
-                self.assertIn("Hanya tugas", active_evt.edits[-1])
+                self.assertIn("You can only retry", active_evt.edits[-1])
 
-                # tunggu semua tugas berakhir sebelum memundurkan waktu
+                # Wait for all tasks to finish before adjusting their timestamps.
                 for _ in range(100):
                     rows = queue.list_history(10)
                     if all(
-                        row["status"] in {"selesai", "gagal", "dibatalkan"} for row in rows
+                        row["status"] in {"completed", "failed", "cancelled"} for row in rows
                     ):
                         break
                     await asyncio.sleep(0.02)
 
-                # prune menghapus baris selesai/gagal yang lebih tua dari batas
+                # Pruning removes terminal tasks older than the cutoff.
                 conn = sqlite3.connect(cfg.db_path)
                 try:
                     conn.execute(

@@ -1,4 +1,4 @@
-"""Tes kecepatan internet async via aiohttp (endpoint Cloudflare Speedtest)."""
+"""Asynchronous internet speed test using aiohttp and Cloudflare Speedtest."""
 
 from __future__ import annotations
 
@@ -8,18 +8,18 @@ from typing import Awaitable, Callable
 
 try:
     import aiohttp
-except ImportError:  # pragma: no cover - fallback saat test tanpa aiohttp
+except ImportError:  # pragma: no cover - fallback for tests without aiohttp
     aiohttp = None
 
 PING_URL = "https://speed.cloudflare.com/__down?bytes=0"
 DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes=10000000"  # 10 MB
 UPLOAD_URL = "https://speed.cloudflare.com/__up"
-UPLOAD_BYTES = 2_000_000  # 2 MB agar cepat & hemat kuota
+UPLOAD_BYTES = 2_000_000  # 2 MB to limit test time and data usage
 
 
 @dataclass(frozen=True)
 class SpeedtestResult:
-    """Hasil pengukuran latensi, download, dan upload."""
+    """Latency, download, and upload measurements."""
 
     ping_ms: float
     download_mbps: float
@@ -29,7 +29,7 @@ class SpeedtestResult:
 
 
 def bytes_per_sec_to_mbps(num_bytes: int, elapsed_sec: float) -> float:
-    """Konversi byte per detik ke Megabit per detik (Mbps)."""
+    """Convert bytes per second to megabits per second (Mbps)."""
     if elapsed_sec <= 0:
         return 0.0
     return (num_bytes * 8.0) / (elapsed_sec * 1_000_000.0)
@@ -40,44 +40,44 @@ async def run_speedtest(
     *,
     timeout_sec: float = 20.0,
 ) -> SpeedtestResult:
-    """Jalankan uji ping, download (10 MB), dan upload (2 MB) secara async."""
+    """Measure ping, download speed (10 MB), and upload speed (2 MB) asynchronously."""
     if aiohttp is None:
-        raise RuntimeError("aiohttp belum terpasang.")
+        raise RuntimeError("aiohttp is required for the speed test.")
 
     timeout = aiohttp.ClientTimeout(total=timeout_sec)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         if on_stage is not None:
-            await on_stage("Mengukur latensi (ping)...")
+            await on_stage("Measuring latency (ping)...")
         ping_samples: list[float] = []
         for _ in range(3):
             t0 = time.monotonic()
             async with session.get(PING_URL) as resp:
                 await resp.read()
                 if resp.status >= 400:
-                    raise RuntimeError(f"Server speedtest membalas HTTP {resp.status}")
+                    raise RuntimeError(f"The speed test server returned HTTP {resp.status}")
             ping_samples.append((time.monotonic() - t0) * 1000.0)
         ping_ms = sum(ping_samples) / len(ping_samples)
 
         if on_stage is not None:
-            await on_stage("Menguji kecepatan download...")
+            await on_stage("Testing download speed...")
         dl_bytes = 0
         dl_start = time.monotonic()
         async with session.get(DOWNLOAD_URL) as resp:
             if resp.status >= 400:
-                raise RuntimeError(f"Download test gagal (HTTP {resp.status})")
+                raise RuntimeError(f"Download test failed (HTTP {resp.status})")
             async for chunk in resp.content.iter_chunked(65536):
                 dl_bytes += len(chunk)
         dl_elapsed = max(0.001, time.monotonic() - dl_start)
         dl_mbps = bytes_per_sec_to_mbps(dl_bytes, dl_elapsed)
 
         if on_stage is not None:
-            await on_stage("Menguji kecepatan upload...")
+            await on_stage("Testing upload speed...")
         payload = b"0" * UPLOAD_BYTES
         ul_start = time.monotonic()
         async with session.post(UPLOAD_URL, data=payload) as resp:
             await resp.read()
             if resp.status >= 400:
-                raise RuntimeError(f"Upload test gagal (HTTP {resp.status})")
+                raise RuntimeError(f"Upload test failed (HTTP {resp.status})")
         ul_elapsed = max(0.001, time.monotonic() - ul_start)
         ul_mbps = bytes_per_sec_to_mbps(UPLOAD_BYTES, ul_elapsed)
 

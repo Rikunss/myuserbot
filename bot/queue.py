@@ -1,4 +1,4 @@
-"""Antrian tugas async dengan batas konkurensi, status, pembatalan, dan SQLite state."""
+"""Asynchronous task queue with concurrency limits, cancellation, and SQLite state."""
 
 from __future__ import annotations
 
@@ -18,21 +18,22 @@ from .progress import ProgressSnapshot, format_progress_message
 
 logger = logging.getLogger("userbot.queue")
 
-ACTIVE_STATUSES = {"antri", "download", "pilih", "proses", "upload"}
-TERMINAL_STATUSES = {"selesai", "gagal", "dibatalkan"}
+ACTIVE_STATUSES = {"queued", "download", "selecting", "processing", "upload"}
+TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+RESTART_ERROR = "Interrupted by a bot restart."
 
 CancelHook = Callable[[], Awaitable[None]]
 
 
 @dataclass
 class TaskRecord:
-    """Representasi satu tugas download/mirror/link di memori & SQLite."""
+    """A download, mirror, or link task shared between memory and SQLite."""
 
     id: str
     kind: str
     source: str
     retry_cmd: str | None = None
-    status: str = "antri"
+    status: str = "queued"
     temp_dir: Path | None = None
     snapshot: ProgressSnapshot | None = None
     error: str | None = None
@@ -47,7 +48,7 @@ TaskRunner = Callable[[TaskRecord], Awaitable[str]]
 
 
 class TaskQueue:
-    """Manajer antrian tugas async dengan SQLite persistence untuk pemulihan restart."""
+    """Manage asynchronous tasks and persist their state in SQLite for restart recovery."""
 
     def __init__(
         self,
@@ -81,7 +82,7 @@ class TaskQueue:
             conn.close()
 
     def init_db(self) -> None:
-        """Inisialisasi tabel tugas di SQLite."""
+        """Initialize the SQLite task table and migrate legacy statuses."""
         with self._connect() as conn:
             conn.execute(
                 """
@@ -104,17 +105,34 @@ class TaskQueue:
                 conn.execute("ALTER TABLE tasks ADD COLUMN partial_paths TEXT")
             if "retry_cmd" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN retry_cmd TEXT")
+            if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+                conn.executemany(
+                    "UPDATE tasks SET status = ? WHERE status = ?",
+                    (
+                        ("queued", "antri"),
+                        ("selecting", "pilih"),
+                        ("processing", "proses"),
+                        ("completed", "selesai"),
+                        ("failed", "gagal"),
+                        ("cancelled", "dibatalkan"),
+                    ),
+                )
+                conn.execute(
+                    "UPDATE tasks SET error = ? WHERE status = 'failed' AND error = ?",
+                    (RESTART_ERROR, "Terputus karena restart bot"),
+                )
+                conn.execute("PRAGMA user_version = 1")
             conn.commit()
 
     def recover_interrupted(self) -> int:
-        """Tandai tugas terputus akibat restart menjadi gagal & bersihkan file parsialnya."""
+        """Mark interrupted tasks as failed and delete their partial files."""
         self.init_db()
         cleaned = 0
         now = time.time()
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, temp_dir, partial_paths FROM tasks "
-                "WHERE status IN ('antri', 'download', 'pilih', 'proses', 'upload')"
+                "WHERE status IN ('queued', 'download', 'selecting', 'processing', 'upload')"
             ).fetchall()
             for row in rows:
                 temp_dir_str = row["temp_dir"]
@@ -132,13 +150,13 @@ class TaskQueue:
                     except (json.JSONDecodeError, OSError):
                         pass
                 conn.execute(
-                    "UPDATE tasks SET status = 'gagal', error = ?, updated_at = ? WHERE id = ?",
-                    ("Terputus karena restart bot", now, row["id"]),
+                    "UPDATE tasks SET status = 'failed', error = ?, updated_at = ? WHERE id = ?",
+                    (RESTART_ERROR, now, row["id"]),
                 )
                 cleaned += 1
             conn.commit()
 
-        # Bersihkan sisa folder yatim di temp_root yang mungkin tidak tercatat
+        # Remove leftover files and folders in temp_root that may have gone untracked.
         if self.temp_root.is_dir():
             for child in self.temp_root.iterdir():
                 if child.is_dir():
@@ -151,12 +169,12 @@ class TaskQueue:
         return cleaned
 
     async def start(self) -> int:
-        """Pulihkan sisa restart, bersihkan riwayat lama, lalu nyalakan worker antrian."""
+        """Recover interrupted tasks, prune old history, and start the queue workers."""
         recovered = self.recover_interrupted()
         self._last_prune_at = time.time()
         pruned = self.prune_history(self.history_keep_days)
         if pruned:
-            logger.info("Menghapus %d baris riwayat tugas yang lebih tua dari %d hari.", pruned, self.history_keep_days)
+            logger.info("Removed %d task history entries older than %d days.", pruned, self.history_keep_days)
         if not self._started:
             self._started = True
             for idx in range(self.max_concurrent):
@@ -165,7 +183,7 @@ class TaskQueue:
         return recovered
 
     async def stop(self) -> None:
-        """Hentikan seluruh worker antrian secara bersih."""
+        """Stop all queue workers cleanly."""
         self._started = False
         for worker in self._workers:
             worker.cancel()
@@ -207,7 +225,7 @@ class TaskQueue:
             conn.commit()
 
     def list_history(self, limit: int = 10) -> list[dict[str, Any]]:
-        """Ambil N baris riwayat tugas terbaru dari tabel tasks."""
+        """Get the most recent task history entries from the tasks table."""
         self.init_db()
         count = max(1, min(50, limit))
         with self._connect() as conn:
@@ -223,7 +241,7 @@ class TaskQueue:
         return [dict(row) for row in rows]
 
     def get_task_row(self, task_id: str) -> dict[str, Any] | None:
-        """Cari satu baris tugas berdasarkan ID (termasuk tugas dari sesi lama)."""
+        """Look up a task by ID, including tasks from previous sessions."""
         self.init_db()
         with self._connect() as conn:
             row = conn.execute(
@@ -236,10 +254,10 @@ class TaskQueue:
         return dict(row) if row is not None else None
 
     def prune_history(self, keep_days: int | None = None) -> int:
-        """Hapus baris tugas yang sudah selesai dan lebih tua dari keep_days.
+        """Delete terminal task rows older than keep_days.
 
-        Nilai <= 0 berarti pertahankan semua riwayat. Tugas yang masih berjalan
-        tidak pernah dihapus.
+        A value of zero or less keeps all history.
+
         """
         days = self.history_keep_days if keep_days is None else keep_days
         if days <= 0:
@@ -250,7 +268,7 @@ class TaskQueue:
             cur = conn.execute(
                 """
                 DELETE FROM tasks
-                WHERE status IN ('selesai', 'gagal', 'dibatalkan') AND updated_at < ?
+                WHERE status IN ('completed', 'failed', 'cancelled') AND updated_at < ?
                 """,
                 (cutoff,),
             )
@@ -258,7 +276,7 @@ class TaskQueue:
             return max(0, cur.rowcount)
 
     def _maybe_prune_history(self) -> None:
-        """Jalankan pembersihan riwayat paling sering sekali per jam."""
+        """Prune history at most once an hour."""
         if self.history_keep_days <= 0:
             return
         now = time.time()
@@ -268,26 +286,26 @@ class TaskQueue:
         try:
             pruned = self.prune_history(self.history_keep_days)
         except sqlite3.Error:
-            logger.exception("Gagal membersihkan riwayat tugas.")
+            logger.exception("Could not prune task history.")
             return
         if pruned:
-            logger.info("Menghapus %d baris riwayat tugas lama.", pruned)
+            logger.info("Removed %d old task history entries.", pruned)
 
     def track_partial_path(self, task: TaskRecord, path: Path) -> None:
-        """Catat path parsial di memori dan SQLite untuk dibersihkan bila cancel/restart."""
+        """Record a partial path in memory and SQLite for cleanup after cancellation or restart."""
         if path not in task.tracked_paths:
             task.tracked_paths.append(path)
             self._save_task_state(task)
 
     def track_partial_paths(self, task: TaskRecord, paths: list[Path]) -> None:
-        """Catat sekumpulan path dalam satu penulisan SQLite."""
+        """Record multiple partial paths in one SQLite write."""
         tracked = list(dict.fromkeys([*task.tracked_paths, *paths]))
         if len(tracked) != len(task.tracked_paths):
             task.tracked_paths = tracked
             self._save_task_state(task)
 
     def set_status(self, task: TaskRecord, status: str, error: str | None = None) -> None:
-        """Perbarui status tugas di memori dan SQLite."""
+        """Update the task status in memory and SQLite."""
         task.status = status
         if error is not None:
             task.error = error
@@ -314,7 +332,7 @@ class TaskQueue:
         on_finish: Callable[[str], Awaitable[None]] | None = None,
         retry_cmd: str | None = None,
     ) -> TaskRecord:
-        """Tambahkan tugas baru ke antrian dan kembalikan TaskRecord."""
+        """Queue a new task and return its TaskRecord."""
         task_id = uuid.uuid4().hex[:6]
         while task_id in self._tasks:
             task_id = uuid.uuid4().hex[:6]
@@ -326,9 +344,9 @@ class TaskQueue:
             kind=kind,
             source=source,
             retry_cmd=retry_cmd,
-            status="antri",
+            status="queued",
             temp_dir=task_temp,
-            snapshot=ProgressSnapshot(stage="antri", filename=source[:60]),
+            snapshot=ProgressSnapshot(stage="queued", filename=source[:60]),
         )
         try:
             self._save_task_state(task)
@@ -343,7 +361,7 @@ class TaskQueue:
         while True:
             task, runner, on_finish = await self._queue.get()
             try:
-                if task.cancel_event.is_set() or task.status == "dibatalkan":
+                if task.cancel_event.is_set() or task.status == "cancelled":
                     self._cleanup_task_files(task)
                     continue
 
@@ -354,29 +372,29 @@ class TaskQueue:
                 try:
                     summary = await running
                     if task.cancel_event.is_set():
-                        self.set_status(task, "dibatalkan")
+                        self.set_status(task, "cancelled")
                         self._cleanup_task_files(task)
                         if on_finish is not None:
-                            await on_finish(f"Tugas `{task.id}` dibatalkan.")
+                            await on_finish(f"Task `{task.id}` cancelled.")
                     else:
-                        self.set_status(task, "selesai")
+                        self.set_status(task, "completed")
                         if task.temp_dir is not None and task.temp_dir.exists():
                             shutil.rmtree(task.temp_dir, ignore_errors=True)
                         if on_finish is not None:
                             await on_finish(summary)
                 except asyncio.CancelledError:
-                    self.set_status(task, "dibatalkan")
+                    self.set_status(task, "cancelled")
                     self._cleanup_task_files(task)
                     if not self._started:
                         raise
                     if on_finish is not None:
-                        await on_finish(f"Tugas `{task.id}` dibatalkan dan file parsial dihapus.")
+                        await on_finish(f"Task `{task.id}` cancelled and partial files deleted.")
                 except Exception as exc:
-                    logger.exception("Tugas %s gagal (worker %d)", task.id, worker_idx)
-                    self.set_status(task, "gagal", error=str(exc))
+                    logger.exception("Task %s failed (worker %d).", task.id, worker_idx)
+                    self.set_status(task, "failed", error=str(exc))
                     self._cleanup_task_files(task)
                     if on_finish is not None:
-                        await on_finish(f"Tugas `{task.id}` gagal: `{exc}`")
+                        await on_finish(f"Task `{task.id}` failed (`{exc}`).")
                 finally:
                     task.asyncio_task = None
             finally:
@@ -384,40 +402,40 @@ class TaskQueue:
                 self._maybe_prune_history()
 
     async def cancel(self, task_id: str) -> tuple[bool, str]:
-        """Batalkan tugas berdasarkan ID, hentikan subprocess, dan hapus file parsial."""
+        """Cancel a task by ID, stop its subprocesses, and delete partial files."""
         task = self._tasks.get(task_id.strip().lower())
         if task is None:
-            return False, f"Tugas `{task_id}` tidak ditemukan."
+            return False, f"Task `{task_id}` was not found."
         if task.status in TERMINAL_STATUSES:
-            return False, f"Tugas `{task_id}` sudah berstatus `{task.status}`."
+            return False, f"Task `{task_id}` is already `{task.status}`."
 
         task.cancel_event.set()
         for hook in list(task.cancel_hooks):
             try:
                 await hook()
             except Exception:
-                logger.exception("Error saat menjalankan cancel hook untuk %s", task.id)
+                logger.exception("Cancellation hook failed for task %s.", task.id)
 
         if task.asyncio_task is not None and not task.asyncio_task.done():
             task.asyncio_task.cancel()
 
-        self.set_status(task, "dibatalkan")
+        self.set_status(task, "cancelled")
         self._cleanup_task_files(task)
-        return True, f"Tugas `{task.id}` dibatalkan dan file parsial dibersihkan."
+        return True, f"Task `{task.id}` cancelled and partial files deleted."
 
     def get_active_tasks(self) -> list[TaskRecord]:
-        """Daftar tugas yang sedang berjalan atau mengantri."""
+        """List running and queued tasks."""
         return [t for t in self._tasks.values() if t.status in ACTIVE_STATUSES]
 
     def format_status_text(self) -> str:
-        """Bangun ringkasan daftar tugas aktif & antrian untuk perintah .status."""
+        """Summarize running and queued tasks for .status."""
         active = self.get_active_tasks()
         if not active:
-            return "Tidak ada tugas aktif atau mengantri saat ini."
-        blocks: list[str] = [f"**Daftar Tugas ({len(active)})**"]
+            return "There are no running or queued tasks."
+        blocks: list[str] = [f"**Tasks ({len(active)})**"]
         for task in active:
             if task.snapshot is not None:
                 blocks.append(format_progress_message(task.id, task.snapshot))
             else:
-                blocks.append(f"**Tugas `{task.id}`** — `{task.status}` (`{task.source[:50]}`)")
+                blocks.append(f"**Task `{task.id}`** — `{task.status}` (`{task.source[:50]}`)")
         return "\n\n".join(blocks)

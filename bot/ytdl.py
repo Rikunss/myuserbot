@@ -1,4 +1,4 @@
-"""Wrapper async subprocess untuk yt-dlp tanpa encode ulang video."""
+"""Run yt-dlp asynchronously and preserve the original video encoding."""
 
 from __future__ import annotations
 
@@ -19,15 +19,15 @@ logger = logging.getLogger("userbot.ytdl")
 
 DEFAULT_MAX_RESOLUTION = 720
 ALLOWED_RESOLUTIONS = {144, 240, 360, 480, 720, 1080, 1440, 2160}
-COOKIE_ERROR_HINT = "Periksa format Netscape, masa berlaku cookie, dan akses akun ke video."
+COOKIE_ERROR_HINT = "Check the Netscape format, cookie expiration, and whether the account can access the video."
 
 
 class YtdlError(RuntimeError):
-    """Error dari wrapper yt-dlp."""
+    """An error from the yt-dlp wrapper."""
 
 
 def build_ytdlp_base_cmd() -> list[str]:
-    """Gunakan binary yt-dlp jika ada, atau fallback ke python -m yt_dlp."""
+    """Use the yt-dlp binary when available or fall back to python -m yt_dlp."""
     binary = shutil.which("yt-dlp")
     if binary:
         return [binary]
@@ -35,7 +35,7 @@ def build_ytdlp_base_cmd() -> list[str]:
 
 
 def is_youtube_url(url: str) -> bool:
-    """Kenali domain YouTube sebelum meneruskan cookie akun."""
+    """Identify YouTube domains before passing account cookies."""
     try:
         parsed = urlparse(url.strip())
     except ValueError:
@@ -47,7 +47,7 @@ def is_youtube_url(url: str) -> bool:
 
 
 def is_explicit_playlist_url(url: str) -> bool:
-    """Deteksi URL playlist/channel YouTube yang berada di luar cakupan."""
+    """Detect unsupported YouTube playlist and channel URLs."""
     if not is_youtube_url(url):
         return False
     parsed = urlparse(url.strip())
@@ -72,35 +72,35 @@ def _youtube_cookie_args(
             temp_root.mkdir(parents=True, exist_ok=True)
         folder = tempfile.TemporaryDirectory(prefix="yt-cookies-", dir=temp_root)
     except OSError:
-        raise YtdlError("Gagal menyiapkan direktori sementara untuk cookie YouTube.") from None
+        raise YtdlError("Could not create a temporary directory for YouTube cookies.") from None
 
     with folder as work_dir:
-        # yt-dlp dapat menulis cookie jar. Salinan privat ini dimiliki satu permintaan.
+        # yt-dlp can write to the cookie jar. Give each request a private copy.
         jar = Path(work_dir) / "cookies.txt"
         try:
             shutil.copyfile(cookies_file, jar)
             jar.chmod(0o600)
         except OSError:
-            raise YtdlError("YTDLP_COOKIES_FILE tidak bisa dibaca. Periksa lokasi dan izin file cookie.") from None
+            raise YtdlError("Could not read YTDLP_COOKIES_FILE. Check the cookie file's path and permissions.") from None
         yield ["--cookies", str(jar)]
 
 
 def parse_resolution(raw: str | None) -> int:
-    """Validasi argumen resolusi (mis. '720' atau '720p')."""
+    """Validate a resolution argument such as '720' or '720p'."""
     if not raw or not raw.strip():
         return DEFAULT_MAX_RESOLUTION
     cleaned = raw.strip().lower().rstrip("p")
     if not cleaned.isdigit():
-        raise YtdlError(f"Resolusi tidak valid: `{raw}`. Contoh: `480`, `720`, `1080`.")
+        raise YtdlError(f"Invalid resolution `{raw}`. Use a value such as `480`, `720`, or `1080`.")
     val = int(cleaned)
     if val not in ALLOWED_RESOLUTIONS:
         allowed = ", ".join(str(x) for x in sorted(ALLOWED_RESOLUTIONS))
-        raise YtdlError(f"Resolusi `{val}p` tidak didukung. Pilihan: {allowed}.")
+        raise YtdlError(f"Resolution `{val}p` is unsupported. Choose one of {allowed}.")
     return val
 
 
 def build_video_format_selector(max_height: int) -> str:
-    """Pilih stream terpisah yang tidak butuh re-encode (utamakan AVC/AAC MP4)."""
+    """Select streams that can be merged without re-encoding, preferring AVC/AAC in MP4."""
     return (
         f"bestvideo[height<={max_height}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
         f"bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/"
@@ -112,7 +112,7 @@ def build_video_format_selector(max_height: int) -> str:
 async def inspect_metadata(
     url: str, timeout: float = 30.0, *, cookies_file: Path | None = None
 ) -> dict:
-    """Baca metadata satu media lewat yt-dlp tanpa mengunduh file."""
+    """Read metadata for one item with yt-dlp without downloading the file."""
     with _youtube_cookie_args(url, cookies_file) as cookie_args:
         return await _inspect_metadata(url, timeout, cookie_args)
 
@@ -143,39 +143,39 @@ async def _inspect_metadata(
     if register_cancel_hook is not None:
         register_cancel_hook(lambda: _terminate_process(proc))
 
-    # Terus baca pipe saat timeout atau pembatalan agar penantian proses tidak macet.
+    # Keep draining the pipes on timeout or cancellation so the process can exit.
     output = asyncio.create_task(proc.communicate())
     try:
         stdout, stderr = await asyncio.wait_for(asyncio.shield(output), timeout=timeout)
     except asyncio.TimeoutError as exc:
-        raise YtdlError("Timeout saat memeriksa metadata URL.") from exc
+        raise YtdlError("Timed out while checking the URL's metadata.") from exc
     finally:
         await _terminate_process(proc)
         await asyncio.gather(output, return_exceptions=True)
 
     if proc.returncode != 0:
         if cookie_args:
-            raise YtdlError(f"Gagal membaca metadata YouTube dengan cookie. {COOKIE_ERROR_HINT}")
+            raise YtdlError(f"Could not read YouTube metadata with the saved cookies. {COOKIE_ERROR_HINT}")
         err = stderr.decode("utf-8", errors="replace").strip()
-        raise YtdlError(f"Gagal membaca URL: {err[-300:] or 'URL tidak valid'}")
+        raise YtdlError(f"Could not read the URL ({err[-300:] or 'invalid URL'}).")
 
     try:
         data = json.loads(stdout.decode("utf-8", errors="replace"))
     except json.JSONDecodeError as exc:
-        raise YtdlError("Output metadata yt-dlp tidak valid.") from exc
+        raise YtdlError("yt-dlp returned invalid metadata.") from exc
 
     if not isinstance(data, dict):
-        raise YtdlError("Output metadata yt-dlp tidak valid.")
+        raise YtdlError("yt-dlp returned invalid metadata.")
     if data.get("_type") == "playlist" or (
         isinstance(data.get("entries"), list) and len(data["entries"]) > 1
     ):
-        raise YtdlError("Download playlist/channel ditolak (di luar cakupan).")
+        raise YtdlError("Playlist and channel downloads are unsupported.")
 
     return data
 
 
 def media_duration(metadata: dict) -> float | None:
-    """Baca durasi dalam detik jika tersedia dan valid."""
+    """Read the duration in seconds if it is available and valid."""
     duration = metadata.get("duration")
     if type(duration) in (int, float) and 0 < duration < float("inf"):
         return duration
@@ -183,7 +183,7 @@ def media_duration(metadata: dict) -> float | None:
 
 
 def available_video_heights(metadata: dict) -> list[int]:
-    """Ambil tinggi piksel unik dari format video yang dilaporkan yt-dlp."""
+    """Get the unique pixel heights of the video formats reported by yt-dlp."""
     formats = metadata.get("formats")
     entries = [*formats, metadata] if isinstance(formats, list) else [metadata]
     heights = {
@@ -241,15 +241,15 @@ async def download_media(
     cancel_event: asyncio.Event | None = None,
     register_cancel_hook: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
 ) -> Path:
-    """Download video atau audio lewat yt-dlp dengan progress dan dukungan cancel."""
+    """Download video or audio with yt-dlp, with progress reporting and cancellation."""
     if is_explicit_playlist_url(url):
-        raise YtdlError("Download playlist/channel ditolak (di luar cakupan).")
+        raise YtdlError("Playlist and channel downloads are unsupported.")
 
     options = [
         "--no-playlist",
         "--newline",
-        # `--print` membuat yt-dlp masuk mode quiet, dan itu mematikan progress.
-        # `--progress` memaksa progress tetap dicetak walau quiet.
+        # `--print` enables quiet mode in yt-dlp and suppresses progress output.
+        # `--progress` restores progress output in quiet mode.
         "--progress",
         "--no-simulate",
         "--no-warnings",
@@ -326,7 +326,7 @@ async def _read_download_result(
     assert proc.stdout is not None
     while True:
         if cancel_event is not None and cancel_event.is_set():
-            raise asyncio.CancelledError("Tugas dibatalkan oleh pengguna.")
+            raise asyncio.CancelledError("Task cancelled by the user.")
 
         raw_line = await proc.stdout.readline()
         if not raw_line:
@@ -364,21 +364,21 @@ async def _read_download_result(
                     last_lines.pop(0)
             if "[Merger]" in line and reporter is not None:
                 await reporter.update(
-                    ProgressSnapshot(stage="proses (remux)", filename=title_hint),
+                    ProgressSnapshot(stage="remuxing", filename=title_hint),
                     force=True,
                 )
 
     rc = await proc.wait()
     if cancel_event is not None and cancel_event.is_set():
-        raise asyncio.CancelledError("Tugas dibatalkan oleh pengguna.")
+        raise asyncio.CancelledError("Task cancelled by the user.")
 
     if rc != 0:
         if using_cookies:
-            raise YtdlError(f"Unduhan YouTube dengan cookie gagal (kode {rc}). {COOKIE_ERROR_HINT}")
+            raise YtdlError(f"YouTube download with the saved cookies failed (exit code {rc}). {COOKIE_ERROR_HINT}")
         tail = "\n".join(last_lines[-5:])
-        raise YtdlError(f"yt-dlp gagal (kode {rc}):\n{tail[-400:]}")
+        raise YtdlError(f"yt-dlp failed with exit code {rc}.\n{tail[-400:]}")
 
     if output_path is None or not output_path.is_file():
-        raise YtdlError("File hasil yt-dlp tidak ditemukan setelah download selesai.")
+        raise YtdlError("Could not find the yt-dlp output file after the download finished.")
 
     return output_path

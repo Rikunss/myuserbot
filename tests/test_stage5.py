@@ -1,4 +1,4 @@
-"""Pengujian unit untuk Tahap 5: Ketahanan 24/7 dan pemulihan tugas terputus saat startup."""
+"""Stage 5 tests for 24/7 operation and interrupted-task recovery on startup."""
 
 from __future__ import annotations
 
@@ -16,6 +16,43 @@ from bot.queue import TaskQueue
 
 
 class Stage5Tests(unittest.IsolatedAsyncioTestCase):
+    def test_migrate_legacy_task_statuses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            queue = TaskQueue(root / "state.db", root / "tmp")
+            queue.init_db()
+            source = "https://example.com/video"
+            legacy_statuses = {
+                "queued": "antri",
+                "selecting": "pilih",
+                "processing": "proses",
+                "completed": "selesai",
+                "failed": "gagal",
+                "cancelled": "dibatalkan",
+            }
+            conn = sqlite3.connect(queue.db_path)
+            try:
+                with conn:
+                    conn.execute("PRAGMA user_version = 0")
+                    conn.executemany(
+                        "INSERT INTO tasks (id, kind, source, status, retry_cmd, error, created_at, updated_at) "
+                        "VALUES (?, 'yt', ?, ?, ?, ?, 0, 0)",
+                        [
+                            (new, source, old, f"{source} 480", "Terputus karena restart bot" if new == "failed" else None)
+                            for new, old in legacy_statuses.items()
+                        ],
+                    )
+            finally:
+                conn.close()
+
+            history = queue.list_history()
+            self.assertEqual({row["id"]: row["status"] for row in history}, {key: key for key in legacy_statuses})
+            failed = queue.get_task_row("failed")
+            self.assertEqual(failed["retry_cmd"], f"{source} 480")
+            self.assertEqual(failed["error"], "Interrupted by a bot restart.")
+            self.assertEqual(queue.prune_history(30), 3)
+            self.assertEqual(queue.recover_interrupted(), 3)
+
     async def test_startup_recovers_interrupted_tasks_and_cleans_partials(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -24,7 +61,7 @@ class Stage5Tests(unittest.IsolatedAsyncioTestCase):
             dl_dir = tmp_path / "dl"
             dl_dir.mkdir(parents=True)
 
-            # Simulasikan tugas terputus dari sesi sebelumnya
+            # Simulate an interrupted task from a previous session.
             q1 = TaskQueue(db_path, temp_root, max_concurrent=1)
             await q1.start()
             task = q1.submit("mirror", "https://example.com/big.iso", lambda _t: None)
@@ -41,18 +78,18 @@ class Stage5Tests(unittest.IsolatedAsyncioTestCase):
             q1.track_partial_path(task, dl_partial)
             q1.track_partial_path(task, dl_aria2)
 
-            # File selesai yang valid di DOWNLOAD_DIR tidak boleh ikut terhapus
+            # Keep completed files in DOWNLOAD_DIR.
             completed_file = dl_dir / "already_done.mp4"
             completed_file.write_bytes(b"good")
 
-            # Folder yatim di temp_root
+            # Create an untracked folder in temp_root.
             orphan_dir = temp_root / "orphan99"
             orphan_dir.mkdir(parents=True)
             (orphan_dir / "x.tmp").write_bytes(b"x")
 
             await q1.stop()
 
-            # Startup ulang bot -> harus menandai gagal & membersihkan file parsial
+            # Restart the bot to mark the task failed and clean up partial files.
             q2 = TaskQueue(db_path, temp_root, max_concurrent=1)
             recovered = await q2.start()
             try:
@@ -71,7 +108,7 @@ class Stage5Tests(unittest.IsolatedAsyncioTestCase):
                     ).fetchone()
                 finally:
                     conn.close()
-                self.assertEqual(row[0], "gagal")
+                self.assertEqual(row[0], "failed")
                 self.assertIn("restart", row[1].lower())
             finally:
                 await q2.stop()
@@ -79,7 +116,7 @@ class Stage5Tests(unittest.IsolatedAsyncioTestCase):
     def test_scripts_exist_and_guard_non_root(self) -> None:
         scripts_dir = PROJECT_ROOT / "scripts"
         for name in ("install_termux.sh", "start.sh", "aria2.conf"):
-            self.assertTrue((scripts_dir / name).is_file(), f"{name} tidak ditemukan")
+            self.assertTrue((scripts_dir / name).is_file(), f"{name} was not found")
 
         install_txt = (scripts_dir / "install_termux.sh").read_text(encoding="utf-8")
         start_txt = (scripts_dir / "start.sh").read_text(encoding="utf-8")

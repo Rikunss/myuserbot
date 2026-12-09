@@ -1,10 +1,8 @@
-"""Penjelajah folder magnet untuk perintah teks dan tombol Telegram."""
+"""Browse magnet link folders with text commands and Telegram buttons."""
 
 from __future__ import annotations
 
 import asyncio
-import logging
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -15,7 +13,6 @@ from .storage import check_min_free_space, format_bytes
 if TYPE_CHECKING:
     from .handlers import AppContext
 
-logger = logging.getLogger("userbot.magnet_menu")
 PAGE_SIZE = 10
 
 
@@ -41,7 +38,7 @@ class MagnetSelection:
         paths = [item.path.relative_to(self.download_dir).parts for item in self.files]
         first = paths[0][0] if paths else ""
         shared_root = bool(first) and all(len(parts) > 1 and parts[0] == first for parts in paths)
-        self.folders = [MagnetFolder(first if shared_root else "Folder utama", None)]
+        self.folders = [MagnetFolder(first if shared_root else "Root folder", None)]
         root_depth = 1 if shared_root else 0
         for item, parts in zip(self.files, paths):
             folder_id = 0
@@ -61,16 +58,16 @@ class MagnetSelection:
 
     def confirm(self, indices: set[int], min_free_gb: float) -> str | None:
         if not self.pending:
-            return "Tugas magnet ini tidak sedang menunggu pilihan file."
+            return "This magnet task is no longer waiting for a file selection."
         if not indices:
-            return "Pilih setidaknya satu file."
+            return "Select at least one file."
         selected = [item for item in self.files if item.index in indices]
         if len(selected) != len(indices):
-            return "Pilihan file magnet tidak valid."
+            return "Invalid magnet file selection."
         required = sum(item.size for item in selected)
         enough, free = check_min_free_space(self.download_dir, min_free_gb)
         if not enough or required > free:
-            return f"Ruang tidak cukup. Pilihan berukuran {format_bytes(required)} dan sisa ruang {format_bytes(free)}."
+            return f"Not enough free space. The selection needs {format_bytes(required)} and only {format_bytes(free)} is available."
         self.choice.set_result(set(indices))
         return None
 
@@ -86,12 +83,12 @@ class MagnetPage:
 
 def get_magnet_page(selection: MagnetSelection, folder_id: int, page: int) -> MagnetPage:
     if not 0 <= folder_id < len(selection.folders):
-        raise ValueError("Nomor folder tidak ditemukan.")
+        raise ValueError("Folder number not found.")
     folder = selection.folders[folder_id]
     child_count = len(folder.children)
     page_count = max(1, (child_count + len(folder.files) + PAGE_SIZE - 1) // PAGE_SIZE)
     if not 1 <= page <= page_count:
-        raise ValueError(f"Halaman di luar rentang. Pilih halaman 1–{page_count}.")
+        raise ValueError(f"Page out of range. Choose a page from 1 to {page_count}.")
     start = (page - 1) * PAGE_SIZE
     end = start + PAGE_SIZE
     return MagnetPage(
@@ -111,8 +108,8 @@ def format_magnet_page(
 ) -> str:
     folder = selection.folders[view.folder_id]
     lines = [
-        f"**File magnet `{task_id}`** · Halaman {view.page}/{view.page_count}",
-        f"📁 `{_display_name(folder.name, 120)}` · {len(folder.children)} folder · {len(folder.files)} file",
+        f"**Magnet files `{task_id}`** · Page {view.page}/{view.page_count}",
+        f"📁 `{_display_name(folder.name, 120)}` · Folders {len(folder.children)} · Files {len(folder.files)}",
     ]
     for child_id in view.folder_ids:
         name = _display_name(selection.folders[child_id].name, 120)
@@ -124,19 +121,19 @@ def format_magnet_page(
         lines.append(f"• {mark}`{item.index}`. `{name}` — `{format_bytes(item.size, iec_units=True)}`")
 
     if prefix is None:
-        lines.append(f"\nDipilih {len(selection.marked)} file")
+        lines.append(f"\nSelected files ({len(selection.marked)})")
         return "\n".join(lines)
 
     command = f"{prefix}files {task_id}"
     if view.folder_ids:
-        lines.append(f"\nBuka folder dengan `{command} folder <nomor>`.")
+        lines.append(f"\nOpen a folder with `{command} folder <number>`.")
     if folder.parent is not None:
         parent = f" folder {folder.parent}" if folder.parent else ""
-        lines.append(f"Folder atas `{command}{parent}`.")
+        lines.append(f"Go to the parent folder with `{command}{parent}`.")
     if view.page < view.page_count:
         current = f" folder {view.folder_id}" if view.folder_id else ""
-        lines.append(f"Halaman berikutnya `{command}{current} {view.page + 1}`.")
-    lines.append(f"Pilih file dengan `{prefix}select {task_id} <nomor|all>` (contoh `1,3-5`).")
+        lines.append(f"Go to the next page with `{command}{current} {view.page + 1}`.")
+    lines.append(f"Select files with `{prefix}select {task_id} <1,3-5|all>`.")
     return "\n".join(lines)
 
 
@@ -160,25 +157,15 @@ def magnet_buttons(task_id: str, selection: MagnetSelection, view: MagnetPage) -
     if folder.parent is not None:
         parent = selection.folders[folder.parent]
         parent_page = list(parent.children.values()).index(view.folder_id) // PAGE_SIZE + 1
-        navigation.append(Button.inline("⬆️ Folder atas", f"{marker}:page:{folder.parent}:{parent_page}"))
+        navigation.append(Button.inline("⬆️ Parent folder", f"{marker}:page:{folder.parent}:{parent_page}"))
     if view.page < view.page_count:
         navigation.append(Button.inline("➡️", f"{marker}:page:{view.folder_id}:{view.page + 1}"))
     if navigation:
         rows.append(navigation)
     if selection.marked:
         data = f"{marker}:download:{view.folder_id}:{view.page}"
-        rows.append([Button.inline(f"Unduh pilihan ({len(selection.marked)})", data)])
+        rows.append([Button.inline(f"Download selected files ({len(selection.marked)})", data)])
     return rows
-
-
-async def send_magnet_menu(client: Any, username: str, command: Any, task_id: str) -> None:
-    chat = await command.get_input_chat()
-    if chat is None:
-        raise ValueError("Chat perintah tidak ditemukan.")
-    results = await client.inline_query(username, f"magnet:{task_id}", entity=chat)
-    if not results:
-        raise ValueError("Bot menu tidak mengembalikan hasil inline.")
-    await results[0].click(entity=chat, reply_to=command.id)
 
 
 async def handle_magnet_query(event: Any, ctx: AppContext) -> None:
@@ -188,7 +175,7 @@ async def handle_magnet_query(event: Any, ctx: AppContext) -> None:
     if event.sender_id == (ctx.self_id or ctx.owner_id) and selection is not None and selection.pending:
         view = get_magnet_page(selection, 0, 1)
         results.append(event.builder.article(
-            "File magnet",
+            "Magnet files",
             text=format_magnet_page(task_id, selection, view),
             buttons=magnet_buttons(task_id, selection, view),
         ))
@@ -197,13 +184,13 @@ async def handle_magnet_query(event: Any, ctx: AppContext) -> None:
 
 async def handle_magnet_button(event: Any, ctx: AppContext) -> None:
     if event.sender_id != ctx.owner_id:
-        await event.answer("Menu ini hanya untuk pemilik userbot.", alert=True)
+        await event.answer("Only the userbot owner can use this menu.", alert=True)
         return
     try:
         _, task_id, action, folder_id, page, *arguments = event.data.decode("ascii").split(":")
         selection = ctx.magnet_selections.get(task_id)
         if selection is None or not selection.pending:
-            await event.answer("Tugas magnet sudah tidak menunggu pilihan.", alert=True)
+            await event.answer("This magnet task is no longer waiting for a file selection.", alert=True)
             return
         view = get_magnet_page(selection, int(folder_id), int(page))
         if action == "toggle" and len(arguments) == 1:
@@ -213,12 +200,12 @@ async def handle_magnet_button(event: Any, ctx: AppContext) -> None:
         elif action not in {"page", "download"} or arguments:
             raise ValueError
     except ValueError:
-        await event.answer("Tombol magnet tidak valid.", alert=True)
+        await event.answer("Invalid magnet menu button.", alert=True)
         return
 
     async with selection.menu_lock:
         if not selection.pending:
-            await event.answer("Tugas magnet sudah tidak menunggu pilihan.", alert=True)
+            await event.answer("This magnet task is no longer waiting for a file selection.", alert=True)
             return
         if action == "download":
             error = selection.confirm(selection.marked, ctx.config.min_free_gb)
@@ -226,7 +213,7 @@ async def handle_magnet_button(event: Any, ctx: AppContext) -> None:
                 await event.answer(error, alert=True)
                 return
             await event.answer()
-            await event.edit(f"Tugas `{task_id}` akan mengunduh {len(selection.marked)} file.", buttons=None)
+            await event.edit(f"Task `{task_id}` will download the selected files ({len(selection.marked)}).", buttons=None)
             return
         if action == "toggle":
             selection.marked.symmetric_difference_update({index})
@@ -235,61 +222,3 @@ async def handle_magnet_button(event: Any, ctx: AppContext) -> None:
             format_magnet_page(task_id, selection, view),
             buttons=magnet_buttons(task_id, selection, view),
         )
-
-
-async def start_magnet_menu(ctx: AppContext) -> None:
-    token = ctx.config.magnet_menu_bot_token
-    if not token:
-        return
-    bot_id, separator, secret = token.partition(":")
-    if not separator or not bot_id.isascii() or not bot_id.isdigit() or not secret:
-        logger.warning("MAGNET_MENU_BOT_TOKEN tidak valid.")
-        return
-
-    from telethon import TelegramClient, events
-    from telethon.errors import MessageNotModifiedError
-
-    bot = None
-    try:
-        bot = TelegramClient(
-            str(ctx.config.data_dir / f"magnet-menu-{bot_id}"),
-            ctx.config.api_id, ctx.config.api_hash, connection_retries=1,
-        )
-        await asyncio.wait_for(bot.start(bot_token=token), timeout=15)
-        account = await asyncio.wait_for(bot.get_me(), timeout=5)
-        if account is None or not account.bot or str(account.id) != bot_id or not account.username:
-            raise ValueError("Identitas bot menu tidak cocok")
-    except Exception as exc:
-        logger.warning("Bot menu magnet belum aktif (%s).", type(exc).__name__)
-        if bot is not None:
-            with suppress(Exception):
-                await asyncio.wait_for(bot.disconnect(), timeout=5)
-        return
-
-    @bot.on(events.InlineQuery(pattern=r"^magnet:([0-9a-f]+)$"))
-    async def on_query(event: Any) -> None:
-        try:
-            await handle_magnet_query(event, ctx)
-        except Exception as exc:
-            logger.warning("Gagal menyiapkan menu magnet (%s).", type(exc).__name__)
-
-    @bot.on(events.CallbackQuery(pattern=rb"^magnet:"))
-    async def on_button(event: Any) -> None:
-        try:
-            await handle_magnet_button(event, ctx)
-        except MessageNotModifiedError:
-            pass
-        except Exception as exc:
-            logger.warning("Gagal memperbarui menu magnet (%s).", type(exc).__name__)
-
-    @bot.on(events.NewMessage(pattern=r"^/start(?:@\w+)?(?:\s|$)"))
-    async def on_start(event: Any) -> None:
-        if event.sender_id != ctx.owner_id or event.chat_id != ctx.owner_id:
-            return
-        try:
-            await event.respond(f"Kirim `{ctx.config.cmd_prefix}mirror <magnet>` di chat tempat kamu ingin memilih file.")
-        except Exception as exc:
-            logger.warning("Gagal membuka menu magnet (%s).", type(exc).__name__)
-
-    ctx.magnet_menu_bot = bot
-    ctx.magnet_menu_username = account.username

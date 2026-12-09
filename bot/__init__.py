@@ -1,1 +1,1 @@
-"""Userbot Telegram Mirror package."""
+"""Telegram Mirror Userbot package."""

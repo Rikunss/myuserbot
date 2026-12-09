@@ -1,4 +1,4 @@
-"""Konfigurasi aplikasi, validasi .env, proteksi non-root, dan setup logging."""
+"""App configuration, .env validation, root checks, and logging setup."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Mapping
 
 try:
     from dotenv import load_dotenv
-except ImportError:  # pragma: no cover - fallback untuk test environment minimal
+except ImportError:  # pragma: no cover - fallback for minimal test environments
     load_dotenv = None
 
 VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -21,14 +21,14 @@ LOG_BACKUP_COUNT = 3
 
 
 class ConfigError(ValueError):
-    """Error validasi konfigurasi."""
+    """Raised when configuration validation fails."""
 
 
 def ensure_not_root() -> None:
-    """Tolak eksekusi jika berjalan sebagai root (uid 0)."""
+    """Reject execution as root (UID 0)."""
     geteuid = getattr(os, "geteuid", None)
     if geteuid is not None and geteuid() == 0:
-        raise ConfigError("Bot tidak boleh dijalankan sebagai root.")
+        raise ConfigError("Run the bot as a regular user.")
 
 
 def _parse_bool(raw: str | None, default: bool, name: str) -> bool:
@@ -39,7 +39,7 @@ def _parse_bool(raw: str | None, default: bool, name: str) -> bool:
         return True
     if val in {"0", "false", "no", "off"}:
         return False
-    raise ConfigError(f"{name} harus bernilai boolean (true/false).")
+    raise ConfigError(f"{name} must be a boolean (true or false).")
 
 
 def _parse_int(
@@ -52,16 +52,16 @@ def _parse_int(
 ) -> int:
     if raw is None or raw.strip() == "":
         if default is None:
-            raise ConfigError(f"{name} wajib diisi.")
+            raise ConfigError(f"{name} is required.")
         return default
     try:
         val = int(raw.strip())
     except ValueError as exc:
-        raise ConfigError(f"{name} harus berupa angka bulat.") from exc
+        raise ConfigError(f"{name} must be an integer.") from exc
     if min_value is not None and val < min_value:
-        raise ConfigError(f"{name} minimal {min_value}.")
+        raise ConfigError(f"{name} must be at least {min_value}.")
     if max_value is not None and val > max_value:
-        raise ConfigError(f"{name} maksimal {max_value}.")
+        raise ConfigError(f"{name} must be at most {max_value}.")
     return val
 
 
@@ -78,16 +78,16 @@ def _parse_float(
     try:
         val = float(raw.strip())
     except ValueError as exc:
-        raise ConfigError(f"{name} harus berupa angka.") from exc
+        raise ConfigError(f"{name} must be a number.") from exc
     if strictly_positive and val <= 0:
-        raise ConfigError(f"{name} harus lebih dari 0.")
+        raise ConfigError(f"{name} must be greater than 0.")
     if min_value is not None and val < min_value:
-        raise ConfigError(f"{name} minimal {min_value}.")
+        raise ConfigError(f"{name} must be at least {min_value}.")
     return val
 
 
 def _parse_env_file_fallback(env_path: Path) -> None:
-    """Parser .env sederhana jika python-dotenv tidak terpasang."""
+    """Parse a basic .env file when python-dotenv is unavailable."""
     if not env_path.is_file():
         return
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -103,7 +103,7 @@ def _parse_env_file_fallback(env_path: Path) -> None:
 
 @dataclass(frozen=True)
 class Config:
-    """Konfigurasi tervalidasi untuk userbot."""
+    """Validated userbot configuration."""
 
     api_id: int
     api_hash: str
@@ -127,28 +127,28 @@ class Config:
 
     @property
     def managed_youtube_cookies_file(self) -> Path:
-        """Lokasi file cookie yang disimpan lewat perintah .cookie."""
+        """Location of the cookie file saved by the .cookie command."""
         return self.data_dir / "youtube-cookies.txt"
 
     @property
     def active_ytdlp_cookies_file(self) -> Path | None:
-        """Pakai file dari .cookie jika tersedia, lalu path dari .env."""
+        """Use the cookie file saved by .cookie or fall back to the path in .env."""
         managed_file = self.managed_youtube_cookies_file
         return managed_file if managed_file.is_file() else self.ytdlp_cookies_file
 
     @property
     def temp_dir(self) -> Path:
-        """Direktori sementara di penyimpanan internal."""
+        """Temporary directory on internal storage."""
         return self.data_dir / "tmp"
 
     @property
     def session_path(self) -> Path:
-        """Path dasar file session Telethon di DATA_DIR."""
+        """Base path for the Telethon session file in DATA_DIR."""
         return self.data_dir / "userbot"
 
     @property
     def db_path(self) -> Path:
-        """Path database SQLite tugas dan token link di DATA_DIR."""
+        """Path to the SQLite database for tasks and link tokens in DATA_DIR."""
         return self.data_dir / "state.db"
 
     @classmethod
@@ -157,7 +157,7 @@ class Config:
         env_path: Path | str | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> "Config":
-        """Muat konfigurasi dari .env (opsional) dan environment variables."""
+        """Load configuration from an optional .env file and environment variables."""
         if env_path is not None:
             path = Path(env_path)
             if load_dotenv is not None:
@@ -176,7 +176,7 @@ class Config:
         api_id = _parse_int(env.get("API_ID"), None, "API_ID", min_value=1)
         api_hash = (env.get("API_HASH") or "").strip()
         if not api_hash:
-            raise ConfigError("API_HASH wajib diisi.")
+            raise ConfigError("API_HASH is required.")
 
         owner_raw = (env.get("OWNER_ID") or "").strip()
         owner_id = _parse_int(owner_raw, None, "OWNER_ID", min_value=1) if owner_raw else None
@@ -212,7 +212,7 @@ class Config:
         log_level = ((env.get("LOG_LEVEL") or "").strip() or "INFO").upper()
         if log_level not in VALID_LOG_LEVELS:
             raise ConfigError(
-                f"LOG_LEVEL tidak valid: {log_level}. Pilih salah satu dari {sorted(VALID_LOG_LEVELS)}."
+                f"Invalid LOG_LEVEL {log_level}. Choose one of {sorted(VALID_LOG_LEVELS)}."
             )
 
         aria2_rpc_port = _parse_int(
@@ -247,7 +247,7 @@ class Config:
 
 
 def resolve_aria2_secret(config: Config) -> str:
-    """Ambil secret aria2 dari config atau buat sekali di DATA_DIR/aria2.secret."""
+    """Use the configured aria2 secret or generate one and store it in DATA_DIR/aria2.secret."""
     if config.aria2_rpc_secret:
         return config.aria2_rpc_secret
     config.data_dir.mkdir(parents=True, exist_ok=True)
@@ -266,7 +266,7 @@ def resolve_aria2_secret(config: Config) -> str:
 
 
 class _SecretRedactingFilter(logging.Filter):
-    """Filter log untuk mencegah kredensial/secret tertulis ke file log."""
+    """Redact credentials and secrets from log output."""
 
     def __init__(self, secrets_to_redact: list[str]) -> None:
         super().__init__()
@@ -291,7 +291,7 @@ def setup_logging(
     level: str = "INFO",
     secrets_to_redact: list[str] | None = None,
 ) -> logging.Logger:
-    """Siapkan rotating file logger (5 MB x 3) di DATA_DIR dan console handler."""
+    """Set up console logging and a 5 MB rotating log in DATA_DIR with three backups."""
     data_dir.mkdir(parents=True, exist_ok=True)
     log_path = data_dir / "userbot.log"
 
@@ -322,7 +322,7 @@ def setup_logging(
     root_logger.addHandler(file_handler)
     root_logger.addHandler(stream_handler)
 
-    # Kurangi noise dari library pihak ketiga
+    # Reduce logging noise from third-party libraries.
     logging.getLogger("telethon").setLevel(logging.WARNING)
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 

@@ -1,4 +1,4 @@
-"""Utilitas penyimpanan, info sistem (storage, RAM, baterai), dan manajemen folder download."""
+"""Storage utilities, RAM and battery information, and download folder management."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class StorageInfo:
-    """Informasi kapasitas disk pada suatu mount point."""
+    """Disk capacity information for a mount point."""
 
     path: Path
     total: int
@@ -23,7 +23,7 @@ class StorageInfo:
 
 @dataclass(frozen=True)
 class RamInfo:
-    """Informasi RAM sistem dan pemakaian RSS proses bot."""
+    """System RAM information and the bot process's RSS."""
 
     total_bytes: int | None
     available_bytes: int | None
@@ -31,7 +31,7 @@ class RamInfo:
 
 
 def format_bytes(num_bytes: int | float, *, iec_units: bool = False) -> str:
-    """Format ukuran dalam kelipatan 1024, dengan label IEC jika diminta."""
+    """Format a size in multiples of 1024 with optional IEC unit labels."""
     size = float(max(0, num_bytes))
     units = ("B", "KiB", "MiB", "GiB", "TiB") if iec_units else ("B", "KB", "MB", "GB", "TB")
     for unit in units:
@@ -44,19 +44,19 @@ def format_bytes(num_bytes: int | float, *, iec_units: bool = False) -> str:
 
 
 def format_duration(seconds: float) -> str:
-    """Format durasi detik menjadi string ringkas (mis. 1j 05m 12d)."""
+    """Format a duration as a short string such as 1h 5m 12s."""
     total = max(0, int(seconds))
     days, rem = divmod(total, 86400)
     hours, rem = divmod(rem, 3600)
     minutes, secs = divmod(rem, 60)
     parts: list[str] = []
     if days:
-        parts.append(f"{days}h")
+        parts.append(f"{days}d")
     if hours or days:
-        parts.append(f"{hours}j")
+        parts.append(f"{hours}h")
     if minutes or hours or days:
         parts.append(f"{minutes}m")
-    parts.append(f"{secs}d")
+    parts.append(f"{secs}s")
     return " ".join(parts)
 
 
@@ -75,7 +75,7 @@ def _find_existing_path(path: Path) -> Path | None:
 
 
 def get_storage_info(path: Path) -> StorageInfo | None:
-    """Ambil statistik ruang disk untuk path target (atau parent terdekat yang ada)."""
+    """Get disk space for the target path or its nearest existing parent."""
     existing = _find_existing_path(path)
     if existing is None:
         return None
@@ -92,7 +92,7 @@ def get_storage_info(path: Path) -> StorageInfo | None:
 
 
 def check_min_free_space(path: Path, min_free_gb: float) -> tuple[bool, int]:
-    """Periksa apakah ruang bebas di path >= min_free_gb."""
+    """Check whether free space at the path meets min_free_gb."""
     info = get_storage_info(path)
     if info is None:
         return False, 0
@@ -101,7 +101,7 @@ def check_min_free_space(path: Path, min_free_gb: float) -> tuple[bool, int]:
 
 
 def get_entry_size(path: Path) -> int:
-    """Hitung ukuran file atau total ukuran isi direktori."""
+    """Get a file's size or the total size of a directory's contents."""
     if path.is_file():
         try:
             return path.stat().st_size
@@ -119,7 +119,7 @@ def get_entry_size(path: Path) -> int:
 
 
 def resolve_safe_download_path(download_dir: Path, raw_name: str) -> Path | None:
-    """Pastikan target path berada di dalam download_dir (anti path traversal & symlink escape)."""
+    """Ensure the resolved path stays inside download_dir, including after following symlinks."""
     cleaned = raw_name.strip().lstrip("/\\")
     if not cleaned:
         return None
@@ -141,7 +141,7 @@ def resolve_safe_download_path(download_dir: Path, raw_name: str) -> Path | None
 def list_downloads(
     download_dir: Path, *, query: str = "", sort_by: str = "name"
 ) -> tuple[list[tuple[str, int, bool]], StorageInfo | None]:
-    """Cari file/folder dan urutkan berdasarkan nama, ukuran, atau waktu modifikasi."""
+    """Find files and folders and sort by name, size, or modification time."""
     info = get_storage_info(download_dir)
     if not download_dir.is_dir():
         return [], info
@@ -170,13 +170,13 @@ def list_downloads(
 
 
 def delete_download(download_dir: Path, target: str) -> tuple[bool, str]:
-    """Hapus satu file/folder di download_dir atau semuanya ('all')."""
+    """Delete one file or folder from download_dir, or clear it with 'all'."""
     if not download_dir.is_dir():
-        return False, f"Folder download `{download_dir}` tidak ditemukan."
+        return False, f"Download folder `{download_dir}` was not found."
 
     arg = target.strip()
     if not arg:
-        return False, "Sebutkan nama file atau `all`."
+        return False, "Specify a filename or `all`."
 
     if arg.lower() == "all":
         count = 0
@@ -189,21 +189,21 @@ def delete_download(download_dir: Path, target: str) -> tuple[bool, str]:
                 count += 1
             except OSError:
                 pass
-        return True, f"Menghapus {count} item dari `{download_dir}`."
+        return True, f"Deleted {count} items from `{download_dir}`."
 
     safe_path = resolve_safe_download_path(download_dir, arg)
     if safe_path is None or not safe_path.exists():
-        return False, f"File `{arg}` tidak ditemukan di folder download."
+        return False, f"File `{arg}` was not found in the download folder."
 
     if safe_path.is_dir():
         shutil.rmtree(safe_path)
     else:
         safe_path.unlink()
-    return True, f"Terhapus: `{safe_path.name}`."
+    return True, f"Deleted `{safe_path.name}`."
 
 
 def get_ram_info() -> RamInfo:
-    """Baca total/available RAM sistem dan RSS proses saat ini."""
+    """Read total and available system RAM and the current process's RSS."""
     total_bytes: int | None = None
     available_bytes: int | None = None
     rss_bytes: int | None = None
@@ -257,7 +257,7 @@ def get_ram_info() -> RamInfo:
 
 
 async def get_battery_info(timeout: float = 3.0) -> str | None:
-    """Ambil level baterai lewat termux-battery-status jika Termux:API tersedia."""
+    """Get the battery level from termux-battery-status when Termux:API is available."""
     binary = shutil.which("termux-battery-status")
     if not binary:
         return None
@@ -292,7 +292,7 @@ async def get_battery_info(timeout: float = 3.0) -> str | None:
 
 
 def same_filesystem(info_a: StorageInfo | None, info_b: StorageInfo | None) -> bool:
-    """Cek apakah dua StorageInfo berada di partisi/mount point yang sama."""
+    """Check whether two StorageInfo objects refer to the same device or mount point."""
     if info_a is None or info_b is None:
         return False
     try:
@@ -302,7 +302,7 @@ def same_filesystem(info_a: StorageInfo | None, info_b: StorageInfo | None) -> b
 
 
 def get_cpu_info() -> tuple[int, tuple[float, float, float] | None]:
-    """Ambil jumlah core CPU dan load average (1m, 5m, 15m) jika tersedia."""
+    """Get the CPU core count and load averages (1m, 5m, 15m) when available."""
     cores = os.cpu_count() or 1
     load_avg: tuple[float, float, float] | None = None
     getloadavg = getattr(os, "getloadavg", None)
@@ -324,17 +324,17 @@ def get_cpu_info() -> tuple[int, tuple[float, float, float] | None]:
 
 
 def read_log_tail(data_dir: Path, lines: int = 20, max_chars: int = 3500) -> str:
-    """Baca baris terakhir dari DATA_DIR/userbot.log dengan batas aman panjang pesan."""
+    """Read the last lines of DATA_DIR/userbot.log within the message length limit."""
     log_path = data_dir / "userbot.log"
     if not log_path.is_file():
-        return "File log belum tersedia."
+        return "The log file is unavailable."
     count = max(1, min(50, lines))
     try:
         all_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
-        return f"Gagal membaca log: {exc}"
+        return f"Could not read the log ({exc})."
     if not all_lines:
-        return "Log masih kosong."
+        return "The log is empty."
     tail = "\n".join(all_lines[-count:])
     if len(tail) > max_chars:
         tail = "...\n" + tail[-max_chars:]

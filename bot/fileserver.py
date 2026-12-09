@@ -1,4 +1,4 @@
-"""File server HTTP lokal (aiohttp) dengan token per file, TTL, dan dukungan HTTP Range."""
+"""Local aiohttp file server with per-file tokens, expiration, and HTTP Range support."""
 
 from __future__ import annotations
 
@@ -15,17 +15,17 @@ from urllib.parse import quote, unquote
 
 try:
     from aiohttp import web
-except ImportError:  # pragma: no cover - fallback saat test tanpa aiohttp
+except ImportError:  # pragma: no cover - fallback for tests without aiohttp
     web = None
 
 logger = logging.getLogger("userbot.fileserver")
 
-STREAM_CHUNK_BYTES = 256 * 1024  # 256 KB agar hemat RAM
+STREAM_CHUNK_BYTES = 256 * 1024  # 256 KB to limit memory use
 
 
 @dataclass(frozen=True)
 class LinkEntry:
-    """Data token link aktif untuk satu file di DOWNLOAD_DIR."""
+    """An active link token for a file in DOWNLOAD_DIR."""
 
     token: str
     filename: str
@@ -34,9 +34,9 @@ class LinkEntry:
 
 
 def parse_range_header(range_header: str, file_size: int) -> tuple[int, int] | None:
-    """Parse header HTTP Range: bytes=start-end menjadi (start, end) inklusif.
+    """Parse an HTTP Range header into inclusive (start, end) byte offsets.
 
-    Mengembalikan None jika format tidak valid atau di luar ukuran file.
+    Return None when the range is invalid or starts outside the file.
     """
     if file_size <= 0 or not range_header:
         return None
@@ -80,7 +80,7 @@ def parse_range_header(range_header: str, file_size: int) -> tuple[int, int] | N
 
 
 def is_path_within_dir(candidate: Path, base_dir: Path) -> bool:
-    """Pastikan candidate (termasuk target symlink) berada di dalam base_dir."""
+    """Check that the resolved candidate path stays within base_dir."""
     try:
         resolved_base = base_dir.resolve(strict=True)
         resolved_candidate = candidate.resolve(strict=True)
@@ -91,7 +91,7 @@ def is_path_within_dir(candidate: Path, base_dir: Path) -> bool:
 
 
 class LinkStore:
-    """Penyimpanan token direct link berbasis SQLite dengan TTL."""
+    """SQLite storage for direct link tokens and their expiration times."""
 
     def __init__(self, db_path: Path, download_dir: Path) -> None:
         self.db_path = db_path
@@ -109,7 +109,7 @@ class LinkStore:
             conn.close()
 
     def init_db(self) -> None:
-        """Buat tabel file_links jika belum ada."""
+        """Create the file_links table if needed."""
         with self._connect() as conn:
             conn.execute(
                 """
@@ -124,7 +124,7 @@ class LinkStore:
             )
 
     def purge_expired(self) -> int:
-        """Hapus link yang sudah melewati masa berlaku."""
+        """Delete expired links."""
         self.init_db()
         now = time.time()
         with self._connect() as conn:
@@ -132,9 +132,9 @@ class LinkStore:
             return cur.rowcount
 
     def create_link(self, file_path: Path, ttl_hours: float) -> LinkEntry:
-        """Buat token acak baru untuk file yang valid di dalam DOWNLOAD_DIR."""
+        """Create a random token for a valid file in DOWNLOAD_DIR."""
         if not is_path_within_dir(file_path, self.download_dir):
-            raise ValueError("File berada di luar DOWNLOAD_DIR atau bukan file valid.")
+            raise ValueError("Choose an existing file inside DOWNLOAD_DIR.")
 
         self.init_db()
         self.purge_expired()
@@ -159,7 +159,7 @@ class LinkStore:
         )
 
     def list_active(self, *, limit: int, offset: int = 0) -> list[LinkEntry]:
-        """Ambil satu halaman link yang belum kedaluwarsa, dari yang terbaru."""
+        """Get one page of unexpired links, newest first."""
         self.init_db()
         with self._connect() as conn:
             rows = conn.execute(
@@ -183,7 +183,7 @@ class LinkStore:
         ]
 
     def revoke(self, token: str) -> bool:
-        """Cabut link aktif berdasarkan token lengkapnya."""
+        """Revoke an active link by its full token."""
         self.init_db()
         with self._connect() as conn:
             cur = conn.execute(
@@ -193,7 +193,7 @@ class LinkStore:
             return cur.rowcount == 1
 
     def resolve_request(self, token: str, requested_filename: str) -> Path | None:
-        """Validasi token, TTL, kecocokan nama file, dan keamanan path."""
+        """Validate the token, expiration time, filename, and resolved path."""
         if not token or not requested_filename:
             return None
 
@@ -224,7 +224,7 @@ class LinkStore:
 
 
 class FileServer:
-    """Server aiohttp lokal (127.0.0.1) untuk menyajikan file hasil download."""
+    """Local aiohttp server that serves downloaded files on loopback."""
 
     def __init__(
         self,
@@ -242,14 +242,14 @@ class FileServer:
         self._site: Any = None
 
     def build_url(self, entry: LinkEntry) -> str:
-        """Bangun URL publik (atau fallback lokal bila PUBLIC_BASE_URL kosong)."""
+        """Build a public URL or use a local URL when PUBLIC_BASE_URL is blank."""
         base = self.public_base_url or f"http://127.0.0.1:{self.port}"
         return f"{base}/{entry.token}/{quote(entry.filename)}"
 
     async def start(self) -> None:
-        """Mulai server HTTP hanya pada 127.0.0.1."""
+        """Start the HTTP server on 127.0.0.1 only."""
         if web is None:
-            raise RuntimeError("aiohttp belum terpasang.")
+            raise RuntimeError("aiohttp is required to start the file server.")
         self.store.init_db()
         self.store.purge_expired()
 
@@ -261,10 +261,10 @@ class FileServer:
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, host="127.0.0.1", port=self.port)
         await self._site.start()
-        logger.info("File server berjalan di http://127.0.0.1:%d", self.port)
+        logger.info("File server listening at http://127.0.0.1:%d", self.port)
 
     async def stop(self) -> None:
-        """Hentikan server HTTP."""
+        """Stop the HTTP server."""
         if self._runner is not None:
             await self._runner.cleanup()
         self._runner = None

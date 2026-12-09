@@ -1,4 +1,4 @@
-"""Parsing dan routing perintah userbot dengan balasan edit pesan."""
+"""Parse and route userbot commands and respond by editing their messages."""
 
 from __future__ import annotations
 
@@ -20,7 +20,8 @@ from .auth import is_owner
 from .config import Config
 from .cookies import MAX_COOKIE_FILE_BYTES, CookieInputError, parse_youtube_cookies, write_youtube_cookies
 from .fileserver import FileServer, LinkEntry, is_path_within_dir
-from .magnet_menu import MagnetSelection, format_magnet_page, get_magnet_page, send_magnet_menu
+from .inline_bot import send_inline_menu
+from .magnet_menu import MagnetSelection, format_magnet_page, get_magnet_page
 from .media import prepare_upload_paths
 from .mirror import Aria2Client, TorrentFile, download_via_aria2
 from .progress import ProgressReporter, ProgressSnapshot
@@ -57,7 +58,7 @@ from .ytdl import (
 try:
     from telethon.errors import FloodWaitError, MessageNotModifiedError
     from telethon.tl.types import InputMediaPhotoExternal
-except ImportError:  # pragma: no cover - fallback saat test tanpa telethon
+except ImportError:  # pragma: no cover - fallback for tests without Telethon
     InputMediaPhotoExternal = None
 
     class FloodWaitError(Exception):
@@ -73,11 +74,12 @@ logger = logging.getLogger("userbot.handlers")
 FILE_PAGE_SIZE = 10
 LINK_PAGE_SIZE = 10
 MAX_BATCH_URLS = 10
+HELP_TITLE = "**Telegram Mirror Userbot Commands**"
 
 
 @dataclass
 class AppContext:
-    """Konteks runtime yang dibagikan ke handler perintah."""
+    """Runtime context shared by command handlers."""
 
     config: Config
     owner_id: int
@@ -96,7 +98,7 @@ class AppContext:
 
 
 def parse_command(text: str | None, prefix: str) -> tuple[str, str] | None:
-    """Ekstrak (nama_perintah, argumen) jika pesan diawali prefix perintah."""
+    """Return the command name and arguments if the message starts with the command prefix."""
     if not text:
         return None
     stripped = text.strip()
@@ -112,7 +114,7 @@ def parse_command(text: str | None, prefix: str) -> tuple[str, str] | None:
 
 
 async def safe_edit(target: Any, text: str) -> bool:
-    """Edit pesan dengan penanganan FloodWaitError dan MessageNotModifiedError."""
+    """Edit a message and handle FloodWaitError and MessageNotModifiedError."""
     while True:
         try:
             await target.edit(text)
@@ -121,52 +123,114 @@ async def safe_edit(target: Any, text: str) -> bool:
             return False
         except FloodWaitError as exc:
             wait_sec = max(1, int(getattr(exc, "seconds", 1))) + 1
-            logger.warning("Terkena FloodWaitError, menunggu %d detik.", wait_sec)
+            logger.warning("FloodWait while editing a message. Waiting %d seconds.", wait_sec)
             await asyncio.sleep(wait_sec)
         except Exception:
-            logger.exception("Gagal mengedit pesan.")
+            logger.exception("Could not edit the message.")
             return False
 
 
-def build_help_text(prefix: str) -> str:
-    """Bangun teks daftar perintah dan contoh pemakaian."""
+def _help_sections(prefix: str) -> dict[str, tuple[str, str]]:
     p = prefix
-    return (
-        "**Daftar Perintah Userbot Mirror**\n\n"
-        f"`{p}help` — Tampilkan daftar perintah ini\n"
-        f"`{p}ping` — Cek status bot dan latensi edit pesan\n"
-        f"`{p}sys` — Info sistem, storage, CPU, RAM, baterai, dan layanan\n"
-        f"`{p}speedtest` — Uji ping, download, dan upload koneksi internet\n"
-        f"`{p}logs [baris]` — Lihat baris terakhir log bot (default 20)\n"
-        f"`{p}restart` — Mulai ulang proses userbot secara bersih\n\n"
-        "**YouTube & Media**\n"
-        f"`{p}yt <url> [resolusi]` — Download video (default maks 720p)\n"
-        f"  Contoh: `{p}yt https://youtu.be/xxxx 480`\n"
-        f"`{p}ytaudio <url> [mp3]` — Download audio saja (default m4a/opus, tambah `mp3` untuk konversi)\n"
-        f"  Contoh: `{p}ytaudio https://youtu.be/xxxx mp3`\n"
-        f"`{p}info <url>` — Lihat thumbnail, judul, durasi, dan resolusi video\n"
-        f"`{p}cookie <nama=nilai>` — Perbarui cookie YouTube dari Saved Messages\n"
-        f"`{p}batch` — Antrikan hingga {MAX_BATCH_URLS} URL, satu URL per baris\n"
-        f"`{p}status` — Lihat daftar tugas aktif dan antrian\n"
-        f"`{p}cancel <id>` — Batalkan tugas dan hapus file parsial\n\n"
-        "**Mirror & Storage**\n"
-        f"`{p}mirror <url|magnet>` — Mirror via aria2 (atau reply file `.torrent`)\n"
-        f"`{p}files <id> [folder <nomor>] [halaman]` — Buka folder dan file magnet\n"
-        f"`{p}select <id> <1,3-5|all>` — Pilih file magnet dan mulai download\n"
-        f"`{p}ls [nama] [--sort name|size|date] [--page N]` — Cari dan urutkan file download\n"
-        f"`{p}del <nama|all>` — Hapus file di folder download\n\n"
-        "**Riwayat**\n"
-        f"`{p}history [jumlah]` — Lihat riwayat tugas dari database (default 10)\n"
-        f"`{p}retry <id>` — Jalankan ulang tugas yang `gagal` atau `dibatalkan`\n\n"
-        "**Direct Link**\n"
-        f"`{p}link <url|nama_file> [--ttl 2h]` — Buat direct link dengan masa berlaku\n"
-        f"`{p}links [halaman]` — Lihat direct link aktif dan sisa waktunya\n"
-        f"`{p}unlink <id>` — Cabut direct link"
-    )
+    return {
+        "system": (
+            "System",
+            f"`{p}help` — Browse available commands\n"
+            f"`{p}ping` — Check bot responsiveness and message edit latency\n"
+            f"`{p}sys` — Show system, storage, CPU, RAM, battery, and service information\n"
+            f"`{p}speedtest` — Test internet latency, download speed, and upload speed\n"
+            f"`{p}logs [count]` — Show the latest log lines (default 20)\n"
+            f"`{p}restart` — Restart the userbot cleanly",
+        ),
+        "media": (
+            "YouTube & Media",
+            f"`{p}yt <url> [resolution]` — Download a video (up to {DEFAULT_MAX_RESOLUTION}p by default)\n"
+            f"  Try `{p}yt https://youtu.be/xxxx 480`\n"
+            f"`{p}ytaudio <url> [mp3]` — Download audio (m4a or opus by default, or add `mp3` to convert)\n"
+            f"  Try `{p}ytaudio https://youtu.be/xxxx mp3`\n"
+            f"`{p}info <url>` — Show the thumbnail, title, duration, and video resolution\n"
+            f"`{p}cookie <NAME=value>` — Update YouTube cookies from Saved Messages",
+        ),
+        "mirror": (
+            "Mirror & Storage",
+            f"`{p}mirror <url|magnet>` — Download with aria2, or reply to a `.torrent` file\n"
+            f"`{p}files <id> [folder <number>] [page]` — Browse folders and files in a magnet download\n"
+            f"`{p}select <id> <1,3-5|all>` — Select magnet files and start downloading\n"
+            f"`{p}ls [keyword] [--sort name|size|date] [--page N]` — Search and sort downloaded files\n"
+            f"`{p}del <filename|all>` — Delete files from the download folder",
+        ),
+        "tasks": (
+            "Tasks",
+            f"`{p}batch` — Queue up to {MAX_BATCH_URLS} URLs, one per line\n"
+            f"`{p}status` — List running and queued tasks\n"
+            f"`{p}cancel <id>` — Cancel a task and delete its partial files\n"
+            f"`{p}history [count]` — Show recent tasks from the database (default 10)\n"
+            f"`{p}retry <id>` — Rerun a `failed` or `cancelled` task",
+        ),
+        "links": (
+            "Direct Links",
+            f"`{p}link <url|filename> [--ttl 2h]` — Create a direct link with an expiration time\n"
+            f"`{p}links [page]` — Show active direct links and their remaining time\n"
+            f"`{p}unlink <id>` — Revoke a direct link",
+        ),
+    }
+
+
+def build_help_text(prefix: str) -> str:
+    """Build the full command list for chats where inline help is unavailable."""
+    sections = [HELP_TITLE]
+    sections.extend(f"**{title}**\n{commands}" for title, commands in _help_sections(prefix).values())
+    return "\n\n".join(sections)
+
+
+def _build_help_menu(prefix: str, category: str = "overview") -> tuple[str, list[list[Any]]]:
+    from telethon import Button
+
+    sections = _help_sections(prefix)
+    if category == "overview":
+        buttons = [[Button.inline(title, f"help:{key}")] for key, (title, _) in sections.items()]
+        return f"{HELP_TITLE}\n\nChoose a category to see its commands.", buttons
+
+    title, commands = sections[category]
+    return f"**{title}**\n\n{commands}", [[Button.inline("Back", "help:overview")]]
+
+
+async def handle_help(event: Any, ctx: AppContext) -> None:
+    username = ctx.magnet_menu_username
+    if ctx.client is not None and username:
+        try:
+            await asyncio.wait_for(send_inline_menu(ctx.client, username, event, "help"), timeout=10)
+            return
+        except Exception as exc:
+            logger.warning("Could not send the inline help menu (%s).", type(exc).__name__)
+    await safe_edit(event, build_help_text(ctx.config.cmd_prefix))
+
+
+async def handle_help_query(event: Any, ctx: AppContext) -> None:
+    results = []
+    if event.sender_id == (ctx.self_id or ctx.owner_id):
+        text, buttons = _build_help_menu(ctx.config.cmd_prefix)
+        results.append(event.builder.article("Userbot commands", text=text, buttons=buttons))
+    await event.answer(results, cache_time=0, private=True)
+
+
+async def handle_help_button(event: Any, ctx: AppContext) -> None:
+    if not is_owner(event.sender_id, ctx.owner_id):
+        await event.answer("Only the userbot owner can use this menu.", alert=True)
+        return
+
+    try:
+        category = event.data.removeprefix(b"help:").decode("ascii")
+        text, buttons = _build_help_menu(ctx.config.cmd_prefix, category)
+    except (KeyError, UnicodeDecodeError):
+        await event.answer("This help menu button is unavailable.", alert=True)
+        return
+    await event.answer()
+    await event.edit(text, buttons=buttons)
 
 
 async def handle_ping(event: Any) -> None:
-    """Ukur latensi round-trip edit pesan ke server Telegram."""
+    """Measure the round-trip time for a Telegram message edit."""
     start = time.monotonic()
     await safe_edit(event, "Pong...")
     elapsed_ms = (time.monotonic() - start) * 1000.0
@@ -174,7 +238,7 @@ async def handle_ping(event: Any) -> None:
 
 
 async def handle_sys(event: Any, ctx: AppContext) -> None:
-    """Tampilkan ringkasan sistem lengkap dengan storage tergabung."""
+    """Show system information with combined storage details."""
     uptime_s = time.monotonic() - ctx.started_at
     internal_info = get_storage_info(ctx.config.data_dir)
     download_info = get_storage_info(ctx.config.download_dir)
@@ -183,61 +247,61 @@ async def handle_sys(event: Any, ctx: AppContext) -> None:
     battery = await get_battery_info()
 
     lines = [
-        "**Status Sistem**",
+        "**System Status**",
         f"• Uptime: `{format_duration(uptime_s)}`",
         f"• Runtime: `Python {platform.python_version()} ({platform.machine() or 'unknown'})`",
     ]
 
     if load_avg is not None:
         lines.append(
-            f"• CPU: `{cores} core` | Load: `{load_avg[0]:.2f}, {load_avg[1]:.2f}, {load_avg[2]:.2f}`"
+            f"• CPU cores: `{cores}` | Load: `{load_avg[0]:.2f}, {load_avg[1]:.2f}, {load_avg[2]:.2f}`"
         )
     else:
-        lines.append(f"• CPU: `{cores} core`")
+        lines.append(f"• CPU cores: `{cores}`")
 
     if same_filesystem(internal_info, download_info) and internal_info is not None:
         lines.append(
-            f"• Storage: sisa `{format_bytes(internal_info.free)}` / `{format_bytes(internal_info.total)}` "
-            f"(terpakai `{format_bytes(internal_info.used)}`)"
+            f"• Storage: `{format_bytes(internal_info.free)}` free of `{format_bytes(internal_info.total)}` "
+            f"(`{format_bytes(internal_info.used)}` used)"
         )
     else:
         int_str = (
-            f"sisa `{format_bytes(internal_info.free)}` / `{format_bytes(internal_info.total)}`"
+            f"`{format_bytes(internal_info.free)}` free of `{format_bytes(internal_info.total)}`"
             if internal_info is not None
-            else "tidak terbaca"
+            else "unavailable"
         )
         dl_str = (
-            f"sisa `{format_bytes(download_info.free)}` / `{format_bytes(download_info.total)}`"
+            f"`{format_bytes(download_info.free)}` free of `{format_bytes(download_info.total)}`"
             if download_info is not None
-            else "tidak tersedia"
+            else "unavailable"
         )
         lines.append(f"• Storage: Internal {int_str} | Download/SD {dl_str}")
 
     if ram.total_bytes is not None and ram.available_bytes is not None:
         used_ram = max(0, ram.total_bytes - ram.available_bytes)
         ram_str = (
-            f"terpakai `{format_bytes(used_ram)}` / `{format_bytes(ram.total_bytes)}` "
-            f"(tersedia `{format_bytes(ram.available_bytes)}`)"
+            f"`{format_bytes(used_ram)}` used of `{format_bytes(ram.total_bytes)}` "
+            f"(`{format_bytes(ram.available_bytes)}` available)"
         )
     else:
-        ram_str = "tidak tersedia di OS ini"
+        ram_str = "unavailable on this OS"
 
     if ram.process_rss_bytes is not None:
         ram_str += f" | Bot RSS: `{format_bytes(ram.process_rss_bytes)}`"
     lines.append(f"• RAM: {ram_str}")
 
     if battery is not None:
-        lines.append(f"• Baterai: `{battery}`")
+        lines.append(f"• Battery: `{battery}`")
     else:
-        lines.append("• Baterai: `Termux:API tidak tersedia`")
+        lines.append("• Battery: `Termux:API unavailable`")
 
     active_tasks = ctx.queue.get_active_tasks() if ctx.queue is not None else []
-    queued_count = sum(1 for t in active_tasks if t.status == "antri")
+    queued_count = sum(1 for t in active_tasks if t.status == "queued")
     running_count = len(active_tasks) - queued_count
-    aria_state = "aktif" if (ctx.mirror is not None and await ctx.mirror.is_alive()) else "standby"
-    fs_state = f"aktif (:{ctx.config.http_port})" if ctx.fileserver is not None else "nonaktif"
+    aria_state = "active" if (ctx.mirror is not None and await ctx.mirror.is_alive()) else "standby"
+    fs_state = f"active (:{ctx.config.http_port})" if ctx.fileserver is not None else "inactive"
     lines.append(
-        f"• Layanan: Tugas `{running_count}` jalan / `{queued_count}` antri | "
+        f"• Services: Tasks `{running_count}` running / `{queued_count}` queued | "
         f"aria2: `{aria_state}` | FileServer: `{fs_state}`"
     )
 
@@ -262,8 +326,8 @@ async def _ensure_space_or_reply(event: Any, ctx: AppContext) -> bool:
     if not enough:
         await safe_edit(
             event,
-            f"Download ditolak: sisa ruang di `{ctx.config.download_dir}` "
-            f"(`{format_bytes(free_bytes)}`) kurang dari batas minimal "
+            f"Not enough free space in `{ctx.config.download_dir}`. "
+            f"Available `{format_bytes(free_bytes)}`, minimum required "
             f"`{ctx.config.min_free_gb:g} GB`.",
         )
         return False
@@ -279,7 +343,7 @@ async def _upload_with_split(
     target_path: Path,
     selected_files: list[Path] | None = None,
 ) -> tuple[int, int]:
-    """Proses split bila melebihi batas upload, lalu upload ke chat Telegram."""
+    """Split files that exceed the upload limit, then upload them to the Telegram chat."""
     assert ctx.queue is not None
     assert task.temp_dir is not None
 
@@ -288,9 +352,9 @@ async def _upload_with_split(
         if selected_files is not None
         else get_entry_size(target_path)
     )
-    ctx.queue.set_status(task, "proses")
+    ctx.queue.set_status(task, "processing")
     await reporter.update(
-        ProgressSnapshot(stage="proses (siapkan upload)", filename=target_path.name, total=total_size),
+        ProgressSnapshot(stage="preparing upload", filename=target_path.name, total=total_size),
         force=True,
     )
 
@@ -327,16 +391,16 @@ async def _upload_with_split(
 
 
 async def handle_yt(event: Any, args: str, ctx: AppContext, *, audio_only: bool) -> TaskRecord | None:
-    """Tangani perintah .yt dan .ytaudio."""
+    """Handle the .yt and .ytaudio commands."""
     if ctx.queue is None:
-        await safe_edit(event, "Antrian tugas belum siap.")
+        await safe_edit(event, "The task queue is unavailable.")
         return
 
     tokens = args.split()
     if not tokens:
         p = ctx.config.cmd_prefix
-        usage = f"`{p}ytaudio <url> [mp3]`" if audio_only else f"`{p}yt <url> [resolusi]`"
-        await safe_edit(event, f"Pemakaian: {usage}")
+        usage = f"`{p}ytaudio <url> [mp3]`" if audio_only else f"`{p}yt <url> [resolution]`"
+        await safe_edit(event, f"Use {usage}")
         return
 
     url = tokens[0]
@@ -351,7 +415,7 @@ async def handle_yt(event: Any, args: str, ctx: AppContext, *, audio_only: bool)
             else:
                 await safe_edit(
                     event,
-                    f"Opsi `{tokens[1]}` tidak dikenal. Gunakan tanpa opsi (m4a/opus) atau `mp3`.",
+                    f"Unknown option `{tokens[1]}`. Omit the option for m4a or opus, or use `mp3`.",
                 )
                 return
     else:
@@ -394,10 +458,10 @@ async def handle_yt(event: Any, args: str, ctx: AppContext, *, audio_only: bool)
             reporter=reporter,
             target_path=out_path,
         )
-        part_note = f" ({parts_count} bagian)" if parts_count > 1 else ""
-        deleted_note = " (file lokal dihapus)" if ctx.config.auto_delete else ""
+        part_note = f" ({parts_count} parts)" if parts_count > 1 else ""
+        deleted_note = " (local file deleted)" if ctx.config.auto_delete else ""
         return (
-            f"Selesai `{task.id}`: `{out_path.name}` "
+            f"Completed task `{task.id}` for `{out_path.name}` "
             f"({format_bytes(size_bytes)}){part_note}{deleted_note}"
         )
 
@@ -405,7 +469,7 @@ async def handle_yt(event: Any, args: str, ctx: AppContext, *, audio_only: bool)
         await safe_edit(event, summary)
 
     task = ctx.queue.submit(kind, url, _runner, on_finish=_on_finish, retry_cmd=retry_cmd)
-    await safe_edit(event, f"Tugas `{task.id}` (`{kind}`) masuk antrian...")
+    await safe_edit(event, f"Queued task `{task.id}` (`{kind}`).")
     return task
 
 
@@ -427,9 +491,9 @@ async def _extract_torrent_reply(event: Any) -> tuple[bytes, str] | None:
 
 
 async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | None:
-    """Tangani perintah .mirror <url|magnet> atau reply ke file .torrent."""
+    """Handle .mirror with a URL, a magnet link, or a reply to a .torrent file."""
     if ctx.queue is None or ctx.mirror is None:
-        await safe_edit(event, "Modul mirror/antrian belum siap.")
+        await safe_edit(event, "Mirroring requires aria2 and an active task queue.")
         return
 
     uri = args.strip()
@@ -441,7 +505,7 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
         if torrent_data is None:
             await safe_edit(
                 event,
-                f"Pemakaian: `{ctx.config.cmd_prefix}mirror <url|magnet>` atau reply file `.torrent`.",
+                f"Use `{ctx.config.cmd_prefix}mirror <url|magnet>` or reply to a `.torrent` file with `{ctx.config.cmd_prefix}mirror`.",
             )
             return
         torrent_bytes, source_label = torrent_data
@@ -464,8 +528,8 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
         async def _choose_files(files: list[TorrentFile]) -> set[int]:
             choice = asyncio.get_running_loop().create_future()
             selection = MagnetSelection(files, download_dir, choice, task.cancel_event)
-            ctx.queue.set_status(task, "pilih")
-            task.snapshot = ProgressSnapshot(stage="pilih file", filename="Magnet")
+            ctx.queue.set_status(task, "selecting")
+            task.snapshot = ProgressSnapshot(stage="selecting files", filename="Magnet")
             ctx.magnet_selections[task.id] = selection
             try:
                 prefix = ctx.config.cmd_prefix
@@ -475,12 +539,12 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
                 if ctx.client is not None and username:
                     try:
                         await asyncio.wait_for(
-                            send_magnet_menu(ctx.client, username, event, task.id), timeout=10
+                            send_inline_menu(ctx.client, username, event, f"magnet:{task.id}"), timeout=10
                         )
                     except Exception as exc:
-                        logger.warning("Gagal mengirim menu magnet ke chat asal (%s).", type(exc).__name__)
+                        logger.warning("Could not send the magnet menu to the original chat (%s).", type(exc).__name__)
                     else:
-                        message = f"Pilih file magnet `{task.id}` lewat tombol pada balasan di chat ini."
+                        message = f"Use the buttons in the reply to select files for magnet task `{task.id}`."
                 await safe_edit(event, message)
                 indices = await selection.choice
             finally:
@@ -510,13 +574,13 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
             target_path=out_path,
             selected_files=selected_paths if is_magnet else None,
         )
-        part_note = f" ({parts_count} kiriman)" if parts_count > 1 else ""
-        deleted_note = " (file lokal dihapus)" if ctx.config.auto_delete else ""
+        part_note = f" ({parts_count} uploads)" if parts_count > 1 else ""
+        deleted_note = " (local files deleted)" if ctx.config.auto_delete else ""
         name = out_path.name
         if selected_paths:
-            name = selected_paths[0].name if len(selected_paths) == 1 else f"{len(selected_paths)} file magnet"
+            name = selected_paths[0].name if len(selected_paths) == 1 else f"{len(selected_paths)} magnet files"
         return (
-            f"Selesai `{task.id}`: `{name}` "
+            f"Completed task `{task.id}` for `{name}` "
             f"({format_bytes(size_bytes)}){part_note}{deleted_note}"
         )
 
@@ -526,7 +590,7 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | 
     task = ctx.queue.submit(
         "mirror", source_label, _runner, on_finish=_on_finish, retry_cmd=uri or None
     )
-    await safe_edit(event, f"Tugas `{task.id}` (`mirror`) masuk antrian...")
+    await safe_edit(event, f"Queued task `{task.id}` (`mirror`).")
     return task
 
 
@@ -542,13 +606,13 @@ async def handle_files(event: Any, args: str, ctx: AppContext) -> None:
         else:
             raise ValueError
     except ValueError:
-        await safe_edit(event, f"Gunakan `{ctx.config.cmd_prefix}files <id> [folder <nomor>] [halaman]`.")
+        await safe_edit(event, f"Use `{ctx.config.cmd_prefix}files <id> [folder <number>] [page]`.")
         return
 
     task_id = parts[0].lower()
     selection = ctx.magnet_selections.get(task_id)
     if selection is None or not selection.pending:
-        await safe_edit(event, "Tugas magnet ini tidak sedang menunggu pilihan file.")
+        await safe_edit(event, "This magnet task is no longer waiting for a file selection.")
         return
     try:
         view = get_magnet_page(selection, folder_id, page)
@@ -581,18 +645,18 @@ def _parse_magnet_selection(raw: str, files: list[TorrentFile]) -> set[int]:
 async def handle_select(event: Any, args: str, ctx: AppContext) -> None:
     parts = args.split(maxsplit=1)
     if len(parts) != 2:
-        await safe_edit(event, f"Gunakan `{ctx.config.cmd_prefix}select <id> <1,3-5|all>`.")
+        await safe_edit(event, f"Use `{ctx.config.cmd_prefix}select <id> <1,3-5|all>`.")
         return
     task_id, raw = parts
     selection = ctx.magnet_selections.get(task_id.lower())
     if selection is None or not selection.pending:
-        await safe_edit(event, "Tugas magnet ini tidak sedang menunggu pilihan file.")
+        await safe_edit(event, "This magnet task is no longer waiting for a file selection.")
         return
 
     try:
         indices = _parse_magnet_selection(raw, selection.files)
     except ValueError:
-        await safe_edit(event, "Pilih nomor file yang terdaftar, misalnya `1,3-5`, atau `all`.")
+        await safe_edit(event, "Choose file numbers from the list, such as `1,3-5`, or choose `all`.")
         return
 
     error = selection.confirm(indices, ctx.config.min_free_gb)
@@ -600,11 +664,11 @@ async def handle_select(event: Any, args: str, ctx: AppContext) -> None:
         await safe_edit(event, error)
         return
 
-    await safe_edit(event, f"Tugas `{task_id.lower()}` akan mengunduh {len(indices)} file yang dipilih.")
+    await safe_edit(event, f"Task `{task_id.lower()}` will download the selected files ({len(indices)}).")
 
 
 async def handle_ls(event: Any, args: str, ctx: AppContext) -> None:
-    """Cari, urutkan, dan tampilkan satu halaman isi DOWNLOAD_DIR."""
+    """Search and sort the contents of DOWNLOAD_DIR and show one page."""
     page = 1
     sort_by = "name"
     search_terms: list[str] = []
@@ -616,15 +680,15 @@ async def handle_ls(event: Any, args: str, ctx: AppContext) -> None:
             elif token == "--sort":
                 sort_by = next(tokens, "").lower()
             elif token.startswith("--"):
-                raise ValueError("Opsi tidak dikenal")
+                raise ValueError("Unknown option")
             else:
                 search_terms.append(token)
         if page < 1 or sort_by not in {"name", "size", "date"}:
-            raise ValueError("Halaman atau urutan tidak valid")
+            raise ValueError("Invalid page or sort order")
     except ValueError:
         await safe_edit(
             event,
-            f"Pemakaian: `{ctx.config.cmd_prefix}ls [nama] [--sort name|size|date] [--page N]`",
+            f"Use `{ctx.config.cmd_prefix}ls [keyword] [--sort name|size|date] [--page N]`",
         )
         return
 
@@ -632,20 +696,20 @@ async def handle_ls(event: Any, args: str, ctx: AppContext) -> None:
     entries, info = list_downloads(ctx.config.download_dir, query=query, sort_by=sort_by)
     if not entries:
         if query:
-            await safe_edit(event, "Tidak ada file atau folder yang cocok dengan pencarian.")
+            await safe_edit(event, "No files or folders match your search.")
             return
-        free_str = f" (sisa `{format_bytes(info.free)}`)" if info else ""
-        await safe_edit(event, f"Folder download `{ctx.config.download_dir}` kosong.{free_str}")
+        free_str = f" (`{format_bytes(info.free)}` free)" if info else ""
+        await safe_edit(event, f"The download folder `{ctx.config.download_dir}` is empty.{free_str}")
         return
 
     page_count = (len(entries) + FILE_PAGE_SIZE - 1) // FILE_PAGE_SIZE
     if page > page_count:
-        await safe_edit(event, f"Halaman di luar rentang. Pilih halaman 1–{page_count}.")
+        await safe_edit(event, f"Page out of range. Choose a page from 1 to {page_count}.")
         return
     start = (page - 1) * FILE_PAGE_SIZE
     lines = [
-        f"**Isi Folder Download** (`{ctx.config.download_dir}`)",
-        f"Halaman {page}/{page_count} · {len(entries)} item",
+        f"**Download Folder** (`{ctx.config.download_dir}`)",
+        f"Page {page}/{page_count} · Total items {len(entries)}",
     ]
     for name, size, is_dir in entries[start : start + FILE_PAGE_SIZE]:
         suffix = "/" if is_dir else ""
@@ -653,35 +717,35 @@ async def handle_ls(event: Any, args: str, ctx: AppContext) -> None:
     total_size = sum(size for _, size, _ in entries)
     lines.append(f"\nTotal: `{format_bytes(total_size)}`")
     if info is not None:
-        lines.append(f"Sisa ruang: `{format_bytes(info.free)}` / `{format_bytes(info.total)}`")
+        lines.append(f"Free space: `{format_bytes(info.free)}` of `{format_bytes(info.total)}`")
     await safe_edit(event, "\n".join(lines))
 
 
 async def handle_del(event: Any, args: str, ctx: AppContext) -> None:
-    """Hapus file di DOWNLOAD_DIR atau seluruh isi folder ('all')."""
+    """Delete files in DOWNLOAD_DIR, or clear the directory with 'all'."""
     if not args.strip():
-        await safe_edit(event, f"Pemakaian: `{ctx.config.cmd_prefix}del <nama_file|all>`")
+        await safe_edit(event, f"Use `{ctx.config.cmd_prefix}del <filename|all>`.")
         return
     _, msg = delete_download(ctx.config.download_dir, args)
     await safe_edit(event, msg)
 
 
 async def handle_status(event: Any, ctx: AppContext) -> None:
-    """Tampilkan daftar tugas aktif dan mengantri."""
+    """List running and queued tasks."""
     if ctx.queue is None:
-        await safe_edit(event, "Antrian tugas belum aktif.")
+        await safe_edit(event, "The task queue is unavailable.")
         return
     await safe_edit(event, ctx.queue.format_status_text())
 
 
 async def handle_cancel(event: Any, args: str, ctx: AppContext) -> None:
-    """Batalkan tugas berdasarkan ID."""
+    """Cancel a task by ID."""
     if ctx.queue is None:
-        await safe_edit(event, "Antrian tugas belum aktif.")
+        await safe_edit(event, "The task queue is unavailable.")
         return
     task_id = args.strip().split()[0] if args.strip() else ""
     if not task_id:
-        await safe_edit(event, f"Pemakaian: `{ctx.config.cmd_prefix}cancel <id>`")
+        await safe_edit(event, f"Use `{ctx.config.cmd_prefix}cancel <id>`.")
         return
     _, msg = await ctx.queue.cancel(task_id)
     await safe_edit(event, msg)
@@ -720,38 +784,38 @@ def _thumbnail_url(metadata: dict) -> str | None:
 
 
 async def handle_info(event: Any, args: str, ctx: AppContext) -> None:
-    """Tampilkan metadata dan thumbnail satu media."""
+    """Show metadata and a thumbnail for one media item."""
     url = args.strip()
     if not _is_http_url(url):
-        await safe_edit(event, f"Pemakaian: `{ctx.config.cmd_prefix}info <url>` (HTTP/HTTPS)")
+        await safe_edit(event, f"Use `{ctx.config.cmd_prefix}info <url>` (HTTP/HTTPS)")
         return
     if is_explicit_playlist_url(url):
-        await safe_edit(event, "Gunakan URL satu video untuk pratinjau.")
+        await safe_edit(event, "Use the URL of a single video to preview it.")
         return
 
-    await safe_edit(event, "Memeriksa metadata media...")
+    await safe_edit(event, "Checking media metadata...")
     try:
         metadata = await inspect_metadata(url, cookies_file=ctx.config.active_ytdlp_cookies_file)
     except (OSError, YtdlError) as exc:
-        await safe_edit(event, f"Pratinjau gagal: {exc}")
+        await safe_edit(event, f"Could not load the preview ({exc}).")
         return
 
-    title = " ".join(str(metadata.get("title") or "").split())[:240] or "Tanpa judul"
+    title = " ".join(str(metadata.get("title") or "").split())[:240] or "Untitled"
     seconds = media_duration(metadata)
-    duration = format_duration(seconds) if seconds is not None else "tidak terdeteksi"
+    duration = format_duration(seconds) if seconds is not None else "unknown"
     heights = ", ".join(f"{height}p" for height in available_video_heights(metadata))
     text = (
-        f"**Info Media**\nJudul: `{title}`\nDurasi: `{duration}`\n"
-        f"Resolusi video: `{heights or 'tidak terdeteksi'}`"
+        f"**Media Info**\nTitle: `{title}`\nDuration: `{duration}`\n"
+        f"Video resolutions: `{heights or 'unknown'}`"
     )
     edited = await safe_edit(event, text)
     thumbnail = _thumbnail_url(metadata)
     if thumbnail is not None and InputMediaPhotoExternal is not None:
         try:
-            # Telegram mengambil gambar dari URL metadata sebagai foto balasan.
+            # Telegram fetches the image from the metadata URL and sends it as a photo reply.
             await event.reply("" if edited else text, file=InputMediaPhotoExternal(thumbnail))
         except Exception as exc:
-            logger.warning("Gagal menampilkan thumbnail di Telegram (%s).", type(exc).__name__)
+            logger.warning("Could not show the thumbnail in Telegram (%s).", type(exc).__name__)
 
 
 async def _read_cookie_reply(event: Any) -> str | None:
@@ -763,30 +827,30 @@ async def _read_cookie_reply(event: Any) -> str | None:
             return None
         size = getattr(getattr(reply, "file", None), "size", None)
         if not isinstance(size, int) or not 0 < size <= MAX_COOKIE_FILE_BYTES:
-            raise CookieInputError("Gunakan file cookie berukuran maksimal 64 KiB.")
+            raise CookieInputError("Use a cookie file no larger than 64 KiB.")
         data = await reply.download_media(file=bytes)
     except CookieInputError:
         raise
     except Exception:
-        raise CookieInputError("Gagal mengambil file cookie dari Telegram.") from None
+        raise CookieInputError("Could not download the cookie file from Telegram.") from None
 
     if not isinstance(data, bytes) or len(data) > MAX_COOKIE_FILE_BYTES:
-        raise CookieInputError("Gagal membaca file cookie dari Telegram.")
+        raise CookieInputError("Could not read the Telegram cookie attachment.")
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
-        raise CookieInputError("Gunakan file cookie teks berformat Netscape.") from None
+        raise CookieInputError("Use a plain-text cookie file in Netscape format.") from None
 
 
 async def handle_cookie(event: Any, args: str, ctx: AppContext) -> None:
-    """Ganti cookie YouTube milik akun ini dari Saved Messages."""
+    """Replace this account's YouTube cookies from Saved Messages."""
     prefix = ctx.config.cmd_prefix
     if (
         ctx.self_id is None
         or getattr(event, "chat_id", None) != ctx.self_id
         or getattr(event, "sender_id", None) != ctx.self_id
     ):
-        await safe_edit(event, f"Jalankan `{prefix}cookie` di Saved Messages akun userbot.")
+        await safe_edit(event, f"Run `{prefix}cookie` in Saved Messages on the userbot account.")
         return
 
     try:
@@ -794,33 +858,33 @@ async def handle_cookie(event: Any, args: str, ctx: AppContext) -> None:
             text = args or await _read_cookie_reply(event)
             if text is None:
                 status = (
-                    f"Kirim `{prefix}cookie NAMA=nilai; LAIN=nilai` atau balas file cookie "
-                    f"Netscape dengan `{prefix}cookie`."
+                    f"Send `{prefix}cookie NAME=value; OTHER=value` or reply to a "
+                    f"Netscape cookie file with `{prefix}cookie`."
                 )
             else:
                 cookies = parse_youtube_cookies(text)
                 write_youtube_cookies(
                     ctx.config.managed_youtube_cookies_file, cookies, download_dir=ctx.config.download_dir
                 )
-                status = "Cookie YouTube tersimpan. Permintaan berikutnya akan memakainya."
+                status = "YouTube cookies saved. The next request will use them."
     except CookieInputError as exc:
         status = str(exc)
     except OSError:
-        status = "Gagal menyimpan cookie YouTube. Periksa izin DATA_DIR."
+        status = "Could not save YouTube cookies. Check DATA_DIR permissions."
     await safe_edit(event, status)
 
 
 async def handle_batch(event: Any, args: str, ctx: AppContext) -> None:
-    """Antrikan satu tugas dan pesan progres terpisah untuk setiap URL."""
+    """Queue a separate task and create a progress message for each URL."""
     urls = [line.strip() for line in args.splitlines() if line.strip()]
     if not urls or len(urls) > MAX_BATCH_URLS:
         await safe_edit(
             event,
-            f"Kirim `{ctx.config.cmd_prefix}batch` diikuti 1–{MAX_BATCH_URLS} URL, satu URL per baris.",
+            f"Send `{ctx.config.cmd_prefix}batch` followed by 1–{MAX_BATCH_URLS} URLs, one per line.",
         )
         return
     if ctx.queue is None:
-        await safe_edit(event, "Antrian tugas belum siap.")
+        await safe_edit(event, "The task queue is unavailable.")
         return
     if not await _ensure_space_or_reply(event, ctx):
         return
@@ -831,25 +895,25 @@ async def handle_batch(event: Any, args: str, ctx: AppContext) -> None:
     for index, url in enumerate(urls, start=1):
         is_magnet = url.lower().startswith("magnet:?") and not any(c.isspace() for c in url)
         if not (_is_http_url(url) or is_magnet):
-            results.append(f"• URL {index} — format URL tidak valid.")
+            results.append(f"• URL {index} — invalid URL.")
             continue
         if url in seen:
-            results.append(f"• URL {index} — duplikat, dilewati.")
+            results.append(f"• URL {index} — skipped duplicate.")
             continue
         seen.add(url)
         youtube = is_youtube_url(url)
         if youtube and is_explicit_playlist_url(url):
-            results.append(f"• URL {index} — gunakan URL satu video.")
+            results.append(f"• URL {index} — use the URL of a single video.")
             continue
         if not youtube and ctx.mirror is None:
-            results.append(f"• URL {index} — modul aria2 belum siap.")
+            results.append(f"• URL {index} — aria2 is unavailable.")
             continue
 
         try:
-            progress_message = await event.reply(f"Menyiapkan URL {index} dari {len(urls)}...")
+            progress_message = await event.reply(f"Preparing URL {index} of {len(urls)}...")
         except Exception:
-            logger.exception("Gagal mengirim pesan progres batch untuk URL %d.", index)
-            results.append(f"• URL {index} — gagal membuat pesan progres.")
+            logger.exception("Could not send a batch progress message for URL %d.", index)
+            results.append(f"• URL {index} — could not create a progress message.")
             continue
 
         try:
@@ -858,22 +922,22 @@ async def handle_batch(event: Any, args: str, ctx: AppContext) -> None:
             else:
                 task = await handle_mirror(progress_message, url, ctx)
         except Exception:
-            logger.exception("Gagal menyiapkan tugas batch untuk URL %d.", index)
-            await safe_edit(progress_message, f"URL {index} gagal masuk antrian.")
+            logger.exception("Could not prepare a batch task for URL %d.", index)
+            await safe_edit(progress_message, f"Could not queue URL {index}.")
             task = None
 
         if task is None:
-            results.append(f"• URL {index} — gagal masuk antrian. Lihat pesan progres.")
+            results.append(f"• URL {index} — could not queue the task. See its progress message.")
         else:
             queued += 1
             results.append(f"• URL {index} — `{task.id}` (`{task.kind}`)")
 
-    heading = f"**Batch** · {queued}/{len(urls)} URL masuk antrian"
+    heading = f"**Batch** · {queued}/{len(urls)} URLs queued"
     await safe_edit(event, "\n".join([heading, *results]))
 
 
 def _parse_link_args(args: str, default_ttl_hours: float) -> tuple[str, float, str | None]:
-    """Baca opsi TTL di akhir sambil mempertahankan spasi dan apostrof dalam nama file."""
+    """Parse the trailing TTL option while preserving spaces and apostrophes in filenames."""
     source = args.strip()
     if len(source) >= 2 and source[0] in "\"'" and source[-1] == source[0]:
         return source[1:-1], default_ttl_hours, None
@@ -884,7 +948,7 @@ def _parse_link_args(args: str, default_ttl_hours: float) -> tuple[str, float, s
 
     ttl_arg = (match.group(1) or "").lower()
     duration = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([mhd])", ttl_arg)
-    error = "TTL harus berupa durasi positif, misalnya `30m`, `2h`, atau `1d`."
+    error = "TTL must be a positive duration such as `30m`, `2h`, or `1d`."
     if duration is None:
         raise ValueError(error)
     factor = {"m": 1 / 60, "h": 1, "d": 24}[duration[2]]
@@ -901,9 +965,9 @@ def _parse_link_args(args: str, default_ttl_hours: float) -> tuple[str, float, s
 def _format_links_reply(
     entries: list[LinkEntry], fileserver: FileServer, target_name: str, ttl_hours: float
 ) -> str:
-    lines = [f"**Direct Link** (`{target_name}`)", f"• Berlaku: `{ttl_hours:g} jam`"]
+    lines = [f"**Direct Link** (`{target_name}`)", f"• Valid for `{ttl_hours:g}h`"]
     if not fileserver.public_base_url:
-        lines.append("• Catatan: `PUBLIC_BASE_URL` belum diisi di `.env` (pakai URL lokal).")
+        lines.append("• Using a local URL because `PUBLIC_BASE_URL` is blank in `.env`.")
     chars_left = 3500 - sum(len(line) + 1 for line in lines)
     shown = 0
     for entry in entries[:20]:
@@ -916,7 +980,7 @@ def _format_links_reply(
         chars_left -= len(line) + 1
         shown += 1
     if len(entries) > shown:
-        lines.append(f"…dan {len(entries) - shown} file lainnya.")
+        lines.append(f"…and {len(entries) - shown} more.")
     return "\n".join(lines)
 
 
@@ -931,12 +995,12 @@ def _create_links_for_target(target_path: Path, fileserver: FileServer, ttl_hour
 
 
 async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
-    """Tangani perintah .link <url|nama_file> (tanpa upload ke Telegram)."""
+    """Create direct links for .link without uploading files to Telegram."""
     if ctx.fileserver is None:
-        await safe_edit(event, "File server belum aktif.")
+        await safe_edit(event, "The file server is unavailable.")
         return
 
-    usage = f"Pemakaian: `{ctx.config.cmd_prefix}link <url|nama_file> [--ttl 2h]`"
+    usage = f"Use `{ctx.config.cmd_prefix}link <url|filename> [--ttl 2h]`."
     try:
         raw, ttl_hours, ttl_arg = _parse_link_args(args, ctx.fileserver.ttl_hours)
     except ValueError as exc:
@@ -957,11 +1021,11 @@ async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
             return
         torrent_bytes, source_label = torrent_data
 
-    # Kasus 1: Pakai file yang sudah ada di DOWNLOAD_DIR
+    # Use an existing file in DOWNLOAD_DIR.
     if torrent_bytes is None and not remote:
         existing = resolve_safe_download_path(ctx.config.download_dir, raw)
         if existing is None or not existing.exists():
-            await safe_edit(event, f"File `{raw}` tidak ditemukan di `{ctx.config.download_dir}`.")
+            await safe_edit(event, f"File `{raw}` was not found in `{ctx.config.download_dir}`.")
             return
         try:
             entries = _create_links_for_target(existing, ctx.fileserver, ttl_hours)
@@ -969,14 +1033,14 @@ async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
             await safe_edit(event, str(exc))
             return
         if not entries:
-            await safe_edit(event, f"Tidak ada file yang bisa dibagikan di `{raw}`.")
+            await safe_edit(event, f"There are no shareable files in `{raw}`.")
             return
         await safe_edit(event, _format_links_reply(entries, ctx.fileserver, existing.name, ttl_hours))
         return
 
-    # Kasus 2: Download dulu lalu buat direct link
+    # Download the file before creating a direct link.
     if ctx.queue is None:
-        await safe_edit(event, "Antrian tugas belum siap.")
+        await safe_edit(event, "The task queue is unavailable.")
         return
     if not await _ensure_space_or_reply(event, ctx):
         return
@@ -1000,7 +1064,7 @@ async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
             )
         else:
             if ctx.mirror is None:
-                raise RuntimeError("Modul mirror aria2 belum siap.")
+                raise RuntimeError("The aria2 mirror service is unavailable.")
             out_path = await download_via_aria2(
                 ctx.mirror,
                 uri=raw or None,
@@ -1026,63 +1090,63 @@ async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
         on_finish=_on_finish,
         retry_cmd=retry_cmd if remote else None,
     )
-    await safe_edit(event, f"Tugas `{task.id}` (`link`) masuk antrian...")
+    await safe_edit(event, f"Queued task `{task.id}` (`link`).")
 
 
 async def handle_links(event: Any, args: str, ctx: AppContext) -> None:
-    """Daftar direct link yang masa berlakunya belum habis."""
+    """List unexpired direct links."""
     if ctx.fileserver is None:
-        await safe_edit(event, "File server belum aktif.")
+        await safe_edit(event, "The file server is unavailable.")
         return
     try:
         page = int(args or "1")
         if not 1 <= page <= sys.maxsize // LINK_PAGE_SIZE:
-            raise ValueError("Halaman di luar rentang")
+            raise ValueError("Page out of range")
     except ValueError:
-        await safe_edit(event, f"Pemakaian: `{ctx.config.cmd_prefix}links [halaman]`")
+        await safe_edit(event, f"Use `{ctx.config.cmd_prefix}links [page]`.")
         return
 
     entries = ctx.fileserver.store.list_active(
         limit=LINK_PAGE_SIZE + 1, offset=(page - 1) * LINK_PAGE_SIZE
     )
     if not entries:
-        message = "Belum ada direct link aktif." if page == 1 else "Halaman ini tidak berisi direct link."
+        message = "There are no active direct links." if page == 1 else "There are no direct links on this page."
         await safe_edit(event, message)
         return
 
     now = time.time()
-    lines = [f"**Direct Link Aktif** · Halaman {page}"]
+    lines = [f"**Active Direct Links** · Page {page}"]
     for entry in entries[:LINK_PAGE_SIZE]:
         seconds = entry.expires_at - now
-        remaining = format_duration(seconds) if math.isfinite(seconds) else "tanpa batas"
+        remaining = format_duration(seconds) if math.isfinite(seconds) else "no expiration"
         if is_path_within_dir(entry.file_path, ctx.fileserver.store.download_dir):
-            access = f"[Buka]({ctx.fileserver.build_url(entry)})"
+            access = f"[Open]({ctx.fileserver.build_url(entry)})"
         else:
-            access = "File tidak tersedia"
-        lines.append(f"• `{entry.filename}` — {access}\n  ID `{entry.token}` · Sisa `{remaining}`")
-    lines.append(f"\nCabut link: `{ctx.config.cmd_prefix}unlink <id>`")
+            access = "File unavailable"
+        lines.append(f"• `{entry.filename}` — {access}\n  ID `{entry.token}` · Remaining `{remaining}`")
+    lines.append(f"\nRevoke a link with `{ctx.config.cmd_prefix}unlink <id>`.")
     if len(entries) > LINK_PAGE_SIZE:
-        lines.append(f"Halaman berikutnya: `{ctx.config.cmd_prefix}links {page + 1}`")
+        lines.append(f"Go to the next page with `{ctx.config.cmd_prefix}links {page + 1}`.")
     await safe_edit(event, "\n".join(lines))
 
 
 async def handle_unlink(event: Any, args: str, ctx: AppContext) -> None:
-    """Cabut satu direct link berdasarkan ID token."""
+    """Revoke a direct link by its token ID."""
     if ctx.fileserver is None:
-        await safe_edit(event, "File server belum aktif.")
+        await safe_edit(event, "The file server is unavailable.")
         return
     tokens = args.split()
     if len(tokens) != 1:
-        await safe_edit(event, f"Pemakaian: `{ctx.config.cmd_prefix}unlink <id>`")
+        await safe_edit(event, f"Use `{ctx.config.cmd_prefix}unlink <id>`.")
         return
     if ctx.fileserver.store.revoke(tokens[0]):
-        await safe_edit(event, "Direct link dicabut.")
+        await safe_edit(event, "Direct link revoked.")
     else:
-        await safe_edit(event, "ID direct link aktif tidak ditemukan.")
+        await safe_edit(event, "No active direct link matches that ID.")
 
 
 async def handle_speedtest(event: Any) -> None:
-    """Jalankan uji kecepatan internet via aiohttp (Cloudflare Speedtest)."""
+    """Test internet speed with aiohttp and Cloudflare Speedtest."""
 
     async def _stage(msg: str) -> None:
         await safe_edit(event, f"**Speedtest**\n{msg}")
@@ -1090,7 +1154,7 @@ async def handle_speedtest(event: Any) -> None:
     try:
         res = await run_speedtest(on_stage=_stage)
     except Exception as exc:
-        await safe_edit(event, f"Speedtest gagal: `{exc}`")
+        await safe_edit(event, f"Speed test failed (`{exc}`).")
         return
 
     download_speed = format_bytes(res.download_mbps * 1_000_000 / 8, iec_units=True)
@@ -1098,56 +1162,56 @@ async def handle_speedtest(event: Any) -> None:
     download_data = format_bytes(res.download_bytes, iec_units=True)
     upload_data = format_bytes(res.upload_bytes, iec_units=True)
     text = (
-        "**Hasil Speedtest** (Cloudflare)\n"
+        "**Speed Test Results** (Cloudflare)\n"
         f"• Ping: `{res.ping_ms:.1f} ms`\n"
         f"• Download: `{res.download_mbps:.2f} Mbps` (`{download_speed}/s`)\n"
         f"• Upload: `{res.upload_mbps:.2f} Mbps` (`{upload_speed}/s`)\n"
-        f"• Data uji unduh/unggah: `{download_data}` / `{upload_data}`"
+        f"• Data used (download / upload): `{download_data}` / `{upload_data}`"
     )
     await safe_edit(event, text)
 
 
 async def handle_logs(event: Any, args: str, ctx: AppContext) -> None:
-    """Tampilkan N baris terakhir dari file log bot."""
+    """Show the requested number of lines from the end of the bot log."""
     count = 20
     if args.strip():
         token = args.strip().split()[0]
         if not token.isdigit():
-            await safe_edit(event, f"Pemakaian: `{ctx.config.cmd_prefix}logs [jumlah_baris]`")
+            await safe_edit(event, f"Use `{ctx.config.cmd_prefix}logs [count]`.")
             return
         count = int(token)
     tail = read_log_tail(ctx.config.data_dir, lines=count)
-    await safe_edit(event, f"**Log Terakhir ({min(50, max(1, count))} baris)**\n```\n{tail}\n```")
+    await safe_edit(event, f"**Recent Logs (up to {min(50, max(1, count))} lines)**\n```\n{tail}\n```")
 
 
 async def handle_restart(event: Any, ctx: AppContext) -> None:
-    """Minta bot menutup koneksi dengan bersih lalu restart proses."""
-    await safe_edit(event, "Merestart userbot...")
+    """Request a clean shutdown and process restart."""
+    await safe_edit(event, "Restarting the userbot...")
     ctx.restart_requested = True
     if ctx.stop_event is not None:
         ctx.stop_event.set()
 
 
 async def handle_history(event: Any, args: str, ctx: AppContext) -> None:
-    """Tampilkan riwayat tugas terbaru dari tabel tasks."""
+    """Show recent task history from the tasks table."""
     if ctx.queue is None:
-        await safe_edit(event, "Antrian tugas belum aktif.")
+        await safe_edit(event, "The task queue is unavailable.")
         return
 
     limit = 10
     if args.strip():
         token = args.strip().split()[0]
         if not token.isdigit():
-            await safe_edit(event, f"Pemakaian: `{ctx.config.cmd_prefix}history [jumlah]`")
+            await safe_edit(event, f"Use `{ctx.config.cmd_prefix}history [count]`.")
             return
         limit = int(token)
 
     rows = ctx.queue.list_history(limit)
     if not rows:
-        await safe_edit(event, "Riwayat tugas masih kosong.")
+        await safe_edit(event, "There are no tasks in history yet.")
         return
 
-    lines = [f"**Riwayat Tugas ({len(rows)} terakhir)**"]
+    lines = [f"**Task History ({len(rows)} most recent)**"]
     for row in rows:
         created = time.strftime("%d-%m %H:%M", time.localtime(float(row["created_at"])))
         source = str(row.get("source") or "").strip()
@@ -1158,41 +1222,41 @@ async def handle_history(event: Any, args: str, ctx: AppContext) -> None:
             f"  ↳ `{source}`"
         )
         error = str(row.get("error") or "").strip()
-        if row["status"] == "gagal" and error:
+        if row["status"] == "failed" and error:
             if len(error) > 80:
                 error = error[:77] + "..."
             lines.append(f"  ↳ error: `{error}`")
 
-    if any(row["status"] in {"gagal", "dibatalkan"} for row in rows):
-        lines.append(f"\nJalankan ulang: `{ctx.config.cmd_prefix}retry <id>`")
+    if any(row["status"] in RETRYABLE_STATUSES for row in rows):
+        lines.append(f"\nRerun a task with `{ctx.config.cmd_prefix}retry <id>`.")
     await safe_edit(event, "\n".join(lines))
 
 
-RETRYABLE_STATUSES = {"gagal", "dibatalkan"}
+RETRYABLE_STATUSES = {"failed", "cancelled"}
 
 
 async def handle_retry(event: Any, args: str, ctx: AppContext) -> None:
-    """Jalankan ulang tugas gagal/dibatalkan memakai sumber yang tersimpan di database."""
+    """Retry a failed or cancelled task using the source saved in the database."""
     if ctx.queue is None:
-        await safe_edit(event, "Antrian tugas belum aktif.")
+        await safe_edit(event, "The task queue is unavailable.")
         return
 
     task_id = args.strip().split()[0].lower() if args.strip() else ""
     if not task_id:
-        await safe_edit(event, f"Pemakaian: `{ctx.config.cmd_prefix}retry <id>`")
+        await safe_edit(event, f"Use `{ctx.config.cmd_prefix}retry <id>`.")
         return
 
     row = ctx.queue.get_task_row(task_id)
     if row is None:
-        await safe_edit(event, f"Tugas `{task_id}` tidak ada di riwayat.")
+        await safe_edit(event, f"Task `{task_id}` was not found in history.")
         return
 
     status = str(row.get("status") or "")
     if status not in RETRYABLE_STATUSES:
         await safe_edit(
             event,
-            f"Tugas `{task_id}` berstatus `{status}`. Hanya tugas `gagal` atau `dibatalkan` "
-            "yang bisa diulang.",
+            f"Task `{task_id}` is `{status}`. You can only retry tasks that are "
+            "`failed` or `cancelled`.",
         )
         return
 
@@ -1201,7 +1265,7 @@ async def handle_retry(event: Any, args: str, ctx: AppContext) -> None:
     if not retry_cmd:
         await safe_edit(
             event,
-            f"Tugas `{task_id}` tidak menyimpan sumber yang bisa diulang (mis. dari reply `.torrent`).",
+            f"Task `{task_id}` has no saved source for retry. This includes tasks started from a `.torrent` reply.",
         )
         return
 
@@ -1212,11 +1276,11 @@ async def handle_retry(event: Any, args: str, ctx: AppContext) -> None:
     elif kind == "link":
         await handle_link(event, retry_cmd, ctx)
     else:
-        await safe_edit(event, f"Jenis tugas `{kind}` tidak mendukung retry.")
+        await safe_edit(event, f"Task type `{kind}` does not support retries.")
 
 
 async def dispatch_message(event: Any, ctx: AppContext) -> bool:
-    """Proses pesan masuk/keluar jika berasal dari owner dan cocok dengan prefix."""
+    """Handle messages from the owner that start with the command prefix."""
     sender_id = getattr(event, "sender_id", None)
     if not is_owner(sender_id, ctx.owner_id):
         return False
@@ -1228,7 +1292,7 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
     cmd, args = parsed
 
     if cmd == "help":
-        await safe_edit(event, build_help_text(ctx.config.cmd_prefix))
+        await handle_help(event, ctx)
         return True
     if cmd == "ping":
         await handle_ping(event)
