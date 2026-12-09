@@ -1,0 +1,367 @@
+"""Drive the companion bot's menus with mocked Telegram events."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from bot.config import Config
+from bot.download_menus import handle_info_query
+from bot.fileserver import FileServer, LinkStore
+from bot.handlers import AppContext, dispatch_message
+from bot.inline_menu import handle_menu_button, handle_menu_query
+from bot.queue import TaskQueue
+from bot.speedtest import SpeedtestResult
+
+
+class Message:
+    def __init__(self, text: str, chat_id: int = -100, message_id: int = 1) -> None:
+        self.raw_text = text
+        self.chat_id = chat_id
+        self.id = message_id
+        self.sender_id = 42
+        self.is_reply = False
+        self.edits: list[str] = []
+        self.replies: list[Message] = []
+
+    async def get_input_chat(self) -> int:
+        return self.chat_id
+
+    async def edit(self, text: str) -> None:
+        self.edits.append(text)
+
+    async def reply(self, text: str, **kwargs) -> Message:
+        message_id = self.id + len(self.replies) + 1
+        message = Message(text, self.chat_id, message_id)
+        self.replies.append(message)
+        return message
+
+
+class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        config = Config.load(environ={
+            "API_ID": "123", "API_HASH": "test", "DOWNLOAD_DIR": str(root / "downloads"),
+            "DATA_DIR": str(root / "data"), "MIN_FREE_GB": "0", "LINK_TTL_HOURS": "12",
+        })
+        config.download_dir.mkdir()
+        self.queue = TaskQueue(config.db_path, config.temp_dir)
+        self.queue.init_db()
+        self.addAsyncCleanup(self.queue.stop)
+        self.links = LinkStore(config.db_path, config.download_dir)
+        self.client = SimpleNamespace(inline_query=AsyncMock(side_effect=self.inline_query), send_message=AsyncMock())
+        self.ctx = AppContext(
+            config=config, owner_id=42, self_id=42, started_at=time.monotonic(),
+            client=self.client, queue=self.queue, magnet_menu_username="menu_bot",
+            fileserver=FileServer(
+                store=self.links, port=8080, public_base_url="https://dl.example.com", ttl_hours=12,
+            ),
+            stop_event=asyncio.Event(),
+        )
+        self.page = {}
+        self.result = SimpleNamespace(click=AsyncMock())
+        self.thumbnail = Mock(return_value=object())
+        telegram = patch.dict(sys.modules, {
+            "telethon": SimpleNamespace(Button=SimpleNamespace(inline=lambda label, data: (label, data.encode()))),
+            "telethon.tl.types": SimpleNamespace(InputWebDocument=self.thumbnail),
+        })
+        telegram.start()
+        self.addCleanup(telegram.stop)
+
+    async def inline_query(self, username: str, query: str, *, entity: int) -> list:
+        self.assertEqual(username, "menu_bot")
+        self.assertRegex(query, r"^menu:[0-9a-f]{16}$")
+        article = Mock(return_value=self.result)
+        event = SimpleNamespace(
+            sender_id=self.ctx.self_id, builder=SimpleNamespace(article=article), answer=AsyncMock(),
+        )
+        await handle_menu_query(event, self.ctx, query.removeprefix("menu:"))
+        event.answer.assert_awaited_once_with([self.result], cache_time=0, private=True)
+        self.page = article.call_args.kwargs
+        return [self.result]
+
+    async def send(self, message: Message) -> None:
+        self.assertTrue(await dispatch_message(message, self.ctx))
+
+    def buttons(self) -> dict[str, bytes]:
+        return dict(button for row in (self.page.get("buttons") or []) for button in row)
+
+    def button_for(self, prefix: str) -> str:
+        return next(label for label in self.buttons() if label.startswith(prefix))
+
+    async def press(self, button: str | bytes, *, sender_id: int = 42) -> AsyncMock:
+        data = self.buttons()[button] if isinstance(button, str) else button
+        self.assertLessEqual(len(data), 64)
+
+        async def edit(text: str, **kwargs) -> None:
+            self.page = {"text": text, **kwargs}
+
+        event = SimpleNamespace(sender_id=sender_id, data=data, answer=AsyncMock(), edit=AsyncMock(side_effect=edit))
+        await handle_menu_button(event, self.ctx)
+        return event.answer
+
+    async def test_tasks_cancel_and_retry_with_the_original_chat(self) -> None:
+        async def run(_task) -> str:
+            return "Complete"
+
+        url = "https://youtu.be/private-source"
+        active = self.queue.submit("yt", url, run, retry_cmd=f"{url} 480")
+        failed = self.queue.submit("yt", url, run, retry_cmd=f"{url} 720")
+        self.queue.set_status(failed, "failed", error="Example failure")
+        old_torrent = self.queue.submit("mirror", "old.torrent", run)
+        self.queue.set_status(old_torrent, "cancelled")
+        message = Message(".status")
+        await self.send(message)
+        self.result.click.assert_awaited_once_with(entity=message.chat_id, reply_to=message.id)
+
+        cancel = self.buttons()[f"Cancel {active.id}"]
+        denied = await self.press(cancel, sender_id=7)
+        denied.assert_awaited_once_with("Only the userbot owner can use this menu.", alert=True)
+        await self.press(cancel)
+        self.assertEqual(active.status, "queued")
+        await self.press("Cancel task")
+        self.assertEqual(active.status, "cancelled")
+        stale = await self.press(cancel)
+        stale.assert_awaited_once_with("This button is out of date. Use the current menu.", alert=True)
+
+        await self.press("History")
+        self.assertNotIn(url, self.page["text"])
+        self.assertNotIn(f"Retry {old_torrent.id}", self.buttons())
+        retry = self.buttons()[f"Retry {failed.id}"]
+        await self.press(retry)
+        self.assertEqual(self.queue.list_history(1)[0]["retry_cmd"], f"{url} 720")
+        self.assertEqual(message.replies[0].chat_id, message.chat_id)
+        self.assertIn("Queued task", message.replies[0].edits[-1])
+        await self.press(retry)
+        self.assertEqual(len(self.queue.list_history()), 4)
+
+    async def test_file_search_sort_and_confirmed_exact_deletion(self) -> None:
+        folder = self.ctx.config.download_dir
+        (folder / "all").write_bytes(b"a")
+        (folder / "another.zip").write_bytes(b"abcdef")
+        for index in range(10):
+            (folder / f"extra-{index}.zip").write_bytes(b"b")
+        await self.send(Message(".ls --sort size"))
+        self.assertTrue(next(iter(self.buttons())).startswith("another.zip"))
+        await self.press("Name")
+        self.assertTrue(next(iter(self.buttons())).startswith("all ·"))
+        await self.press("Next")
+        self.assertIn("Page 2/2", self.page["text"])
+        await self.press("Previous")
+        self.assertIn("Page 1/2", self.page["text"])
+
+        await self.send(Message(".ls all"))
+        self.assertIn("Search `all`", self.page["text"])
+        await self.press(self.button_for("all ·"))
+        await self.press("Delete")
+        (folder / "all").rename(folder / "old-copy")
+        (folder / "all").write_bytes(b"new file")
+        await self.press("Delete permanently")
+        self.assertIn("item changed", self.page["text"])
+        self.assertTrue((folder / "all").is_file())
+
+        await self.press("Back to files")
+        await self.press(self.button_for("all ·"))
+        await self.press("Delete")
+        await self.press("Delete permanently")
+        self.assertFalse((folder / "all").exists())
+        self.assertTrue((folder / "another.zip").is_file())
+
+    async def test_link_creation_and_listing_keep_access_urls_private(self) -> None:
+        file_path = self.ctx.config.download_dir / "report.txt"
+        file_path.write_bytes(b"report")
+        await self.send(Message(".link report.txt"))
+        self.assertIn("Default (12h)", self.buttons())
+        before = time.time()
+        await self.press("30m")
+        entries = self.links.list_active(limit=10)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertGreaterEqual(entry.expires_at, before + 1800)
+        url = self.ctx.fileserver.build_url(entry)
+        self.assertNotIn(entry.token, self.page["text"])
+        owner, message = self.client.send_message.await_args.args
+        self.assertEqual(owner, self.ctx.owner_id)
+        self.assertIn(url, message)
+
+        command = Message(".links")
+        await self.send(command)
+        await self.press(self.button_for("report.txt"))
+        self.assertNotIn(url, self.page["text"])
+        await self.press("Send link privately")
+        self.assertIn(url, self.client.send_message.await_args.args[1])
+        await self.press("Back to links")
+        await self.press(self.button_for("report.txt"))
+        await self.press("Share here")
+        self.assertEqual(command.replies, [])
+        await self.press("Share link")
+        self.assertIn(url, command.replies[0].raw_text)
+        await self.press(self.button_for("report.txt"))
+        await self.press("Revoke")
+        self.assertTrue(self.links.list_active(limit=10))
+        await self.press("Revoke link")
+        self.assertEqual(self.links.list_active(limit=10), [])
+
+    async def test_text_link_fallback_is_private(self) -> None:
+        file_path = self.ctx.config.download_dir / "report.txt"
+        file_path.write_bytes(b"report")
+        entry = self.links.create_link(file_path, 2)
+        self.client.inline_query.side_effect = RuntimeError("Inline mode is restricted")
+        command = Message(".links")
+        with self.assertLogs("userbot.inline_menu", level="WARNING"):
+            await self.send(command)
+        self.assertNotIn(entry.token, command.edits[-1])
+        self.assertIn(entry.token, self.client.send_message.await_args.args[1])
+        self.assertEqual(self.ctx.inline_menus, {})
+
+        command = Message(".link report.txt")
+        with self.assertLogs("userbot.inline_menu", level="WARNING"):
+            await self.send(command)
+        new_link, = self.links.list_active(limit=1)
+        self.assertNotIn(new_link.token, command.edits[-1])
+        self.assertIn(new_link.token, self.client.send_message.await_args.args[1])
+
+        self.client.send_message.reset_mock()
+        share_command = Message(".link report.txt --ttl 2h --share")
+        await self.send(share_command)
+        shared_link, = self.links.list_active(limit=1)
+        self.assertIn(shared_link.token, share_command.edits[-1])
+        self.client.send_message.assert_not_awaited()
+
+    async def test_system_renders_speedtest_progress_and_private_controls(self) -> None:
+        async def speedtest(on_stage):
+            await on_stage("Testing the download...")
+            self.assertIn("Testing the download", self.page["text"])
+            return SpeedtestResult(12.0, 20.0, 4.0, 10_000_000, 2_000_000)
+
+        await self.send(Message(".sys"))
+        self.assertIn("Refresh", self.buttons())
+        self.assertNotIn("Logs", self.buttons())
+        self.assertNotIn("Restart", self.buttons())
+        with patch("bot.handlers.run_speedtest", side_effect=speedtest) as measure:
+            await self.press("Speed test")
+        measure.assert_awaited_once()
+        self.assertIn("20.00 Mbps", self.page["text"])
+
+        await self.send(Message(".sys", chat_id=42))
+        await self.press("Logs")
+        await self.press("50 lines")
+        self.assertIn("up to 50 lines", self.page["text"])
+        await self.press("Back to system")
+        await self.press("Restart")
+        self.assertFalse(self.ctx.stop_event.is_set())
+        await self.press("Restart userbot")
+        self.assertTrue(self.ctx.restart_requested)
+        self.assertTrue(self.ctx.stop_event.is_set())
+
+    async def test_download_options_enqueue_only_after_click(self) -> None:
+        url = "https://example.com/" + "video" * 70
+        video = Message(f".yt {url}", chat_id=-123)
+        await self.send(video)
+        self.assertEqual(self.queue.list_history(), [])
+        choose = self.buttons()["480p"]
+        await self.press(choose)
+        await self.press(choose)
+        rows = self.queue.list_history()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["retry_cmd"], f"{url} 480")
+        self.assertIn("Queued task", video.edits[-1])
+        self.assertIn("View tasks", self.buttons())
+
+        await self.send(Message(".ytaudio https://youtu.be/example"))
+        await self.press("MP3")
+        self.assertEqual(self.queue.list_history(1)[0]["retry_cmd"], "https://youtu.be/example mp3")
+
+        self.ctx.mirror = object()
+        await self.send(Message(".mirror https://example.com/archive.zip"))
+        await self.press("Create direct link")
+        await self.press("2h")
+        self.assertEqual(self.queue.list_history(1)[0]["retry_cmd"], "https://example.com/archive.zip --ttl 2h")
+
+    async def test_torrent_link_uses_the_original_reply_after_expiry_selection(self) -> None:
+        await self.queue.start()
+        self.ctx.self_id = 43
+        self.ctx.mirror = object()
+        torrent = SimpleNamespace(
+            document=object(), file=SimpleNamespace(name="sample.torrent", mime_type="application/x-bittorrent"),
+            download_media=AsyncMock(return_value=b"torrent attachment"),
+        )
+        command = Message(".link")
+        command.is_reply = True
+        command.get_reply_message = AsyncMock(return_value=torrent)
+        result = self.ctx.config.download_dir / "sample.zip"
+        result.write_bytes(b"archive")
+        await self.send(command)
+        torrent.download_media.assert_not_awaited()
+        with patch("bot.handlers.download_via_aria2", return_value=result) as mirror:
+            await self.press("1d")
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+        self.assertEqual(mirror.await_args.kwargs["torrent_bytes"], b"torrent attachment")
+        entry, = self.links.list_active(limit=5)
+        self.assertIn(entry.token, self.client.send_message.await_args.args[1])
+        self.assertNotIn(entry.token, command.replies[0].edits[-1])
+        self.assertIsNone(self.queue.list_history(1)[0]["retry_cmd"])
+
+    async def test_video_upload_uses_the_command_chat_and_message(self) -> None:
+        await self.queue.start()
+        path = self.ctx.config.download_dir / "sample.mp4"
+        path.write_bytes(b"video")
+        command = Message(".yt https://youtu.be/sample", chat_id=-123, message_id=7)
+        with (
+            patch("bot.handlers.download_media", return_value=path) as download,
+            patch("bot.handlers.upload_files", return_value=1) as upload,
+        ):
+            await self.send(command)
+            await self.press("720p (default)")
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+        self.assertEqual(download.await_args.kwargs["max_resolution"], 720)
+        self.assertEqual(upload.await_args.args[:2], (self.ctx.client, command.chat_id))
+        self.assertEqual(upload.await_args.kwargs["reply_to"], command.id)
+        self.assertEqual(self.queue.list_history(1)[0]["status"], "completed")
+
+    async def test_batch_keeps_multiline_input_and_opens_tasks(self) -> None:
+        self.ctx.mirror = object()
+        command = Message(".batch\nhttps://youtu.be/sample\nhttps://example.com/sample.zip")
+        await self.send(command)
+        self.assertIn("2/2 URLs queued", command.edits[-1])
+        self.assertEqual({row["kind"] for row in self.queue.list_history()}, {"yt", "mirror"})
+        self.assertEqual(sum(label.startswith("Cancel ") for label in self.buttons()), 2)
+
+    async def test_info_command_and_standalone_inline_preview(self) -> None:
+        url = "https://youtu.be/sample"
+        metadata = {
+            "title": "Sample video", "duration": 125, "formats": [{"height": 480}, {"height": 720}],
+            "thumbnail": "https://example.com/image.jpg",
+        }
+        with patch("bot.handlers.inspect_metadata", return_value=metadata):
+            await self.send(Message(f".info {url}"))
+        self.assertIn("Sample video", self.page["text"])
+        await self.press("Download video")
+        self.assertEqual(set(self.buttons()), {"480p", "720p (default)", "Back"})
+
+        article = Mock(return_value=object())
+        inline = SimpleNamespace(sender_id=42, builder=SimpleNamespace(article=article), answer=AsyncMock())
+        denied = SimpleNamespace(sender_id=7, answer=AsyncMock())
+        with patch("bot.download_menus.inspect_metadata", return_value=metadata) as inspect:
+            await handle_info_query(denied, self.ctx, url)
+            denied.answer.assert_awaited_once_with([], cache_time=0, private=True)
+            inspect.assert_not_called()
+            await handle_info_query(inline, self.ctx, url)
+        self.assertEqual(article.call_args.args, ("Sample video",))
+        self.assertIn("2m 5s", article.call_args.kwargs["text"])
+        self.thumbnail.assert_called_once_with(
+            url="https://example.com/image.jpg", size=0, mime_type="image/jpeg", attributes=[],
+        )
+        inline.answer.assert_awaited_once_with([article.return_value], cache_time=0, private=True)

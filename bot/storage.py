@@ -118,15 +118,15 @@ def get_entry_size(path: Path) -> int:
     return total
 
 
-def resolve_safe_download_path(download_dir: Path, raw_name: str) -> Path | None:
+def resolve_safe_download_path(download_dir: Path, raw_name: str, *, exact: bool = False) -> Path | None:
     """Ensure the resolved path stays inside download_dir, including after following symlinks."""
-    cleaned = raw_name.strip().lstrip("/\\")
+    cleaned = raw_name if exact else raw_name.strip().lstrip("/\\")
     if not cleaned:
         return None
     try:
         base = download_dir.resolve()
         candidate = (base / cleaned).resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
 
     if candidate == base:
@@ -169,16 +169,16 @@ def list_downloads(
     return entries, info
 
 
-def delete_download(download_dir: Path, target: str) -> tuple[bool, str]:
+def delete_download(download_dir: Path, target: str, *, exact: bool = False) -> tuple[bool, str]:
     """Delete one file or folder from download_dir, or clear it with 'all'."""
     if not download_dir.is_dir():
         return False, f"Download folder `{download_dir}` was not found."
 
-    arg = target.strip()
+    arg = target if exact else target.strip()
     if not arg:
         return False, "Specify a filename or `all`."
 
-    if arg.lower() == "all":
+    if not exact and arg.lower() == "all":
         count = 0
         for item in list(download_dir.iterdir()):
             try:
@@ -191,7 +191,7 @@ def delete_download(download_dir: Path, target: str) -> tuple[bool, str]:
                 pass
         return True, f"Deleted {count} items from `{download_dir}`."
 
-    safe_path = resolve_safe_download_path(download_dir, arg)
+    safe_path = resolve_safe_download_path(download_dir, arg, exact=exact)
     if safe_path is None or not safe_path.exists():
         return False, f"File `{arg}` was not found in the download folder."
 

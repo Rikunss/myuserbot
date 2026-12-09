@@ -38,6 +38,8 @@ async def start_inline_bot(ctx: AppContext) -> None:
     from telethon.errors import MessageNotModifiedError
 
     from .handlers import handle_help_button, handle_help_query
+    from .inline_menu import handle_menu_button, handle_menu_query
+    from .download_menus import handle_info_query
 
     bot = None
     try:
@@ -56,20 +58,27 @@ async def start_inline_bot(ctx: AppContext) -> None:
                 await asyncio.wait_for(bot.disconnect(), timeout=5)
         return
 
-    @bot.on(events.InlineQuery(pattern=r"^(?:help|magnet:([0-9a-f]+))$"))
+    @bot.on(events.InlineQuery(pattern=r"^(?:help|magnet:([0-9a-f]+)|menu:[0-9a-f]{16}|info[ \t]+\S+[ \t]*)$"))
     async def on_query(event: Any) -> None:
         try:
-            if event.pattern_match.group(1) is None:
+            query = event.pattern_match.group(0)
+            if query.startswith("menu:"):
+                await handle_menu_query(event, ctx, query.removeprefix("menu:"))
+            elif query.startswith("info"):
+                await handle_info_query(event, ctx, query.split(maxsplit=1)[1].strip())
+            elif query == "help":
                 await handle_help_query(event, ctx)
             else:
                 await handle_magnet_query(event, ctx)
         except Exception as exc:
             logger.warning("Could not prepare an inline menu (%s).", type(exc).__name__)
 
-    @bot.on(events.CallbackQuery(pattern=rb"^(?:help|magnet):"))
+    @bot.on(events.CallbackQuery(pattern=rb"^(?:help|magnet|menu):"))
     async def on_button(event: Any) -> None:
         try:
-            if event.data.startswith(b"help:"):
+            if event.data.startswith(b"menu:"):
+                await handle_menu_button(event, ctx)
+            elif event.data.startswith(b"help:"):
                 await handle_help_button(event, ctx)
             else:
                 await handle_magnet_button(event, ctx)

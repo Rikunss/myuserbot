@@ -44,21 +44,21 @@ A personal Telegram userbot built with Python `asyncio` and Telethon. It runs ar
 
 ## Stage 2 Manual Test
 
-1. Send `.yt <url>` in Saved Messages using a 720p video about 10 minutes long.
+1. Send `.yt <url>` in Saved Messages using a 720p video about 10 minutes long. Choose **720p (default)** if a resolution menu appears.
 
    - The message shows the filename, percentage, size, speed, and ETA and updates at most once every five seconds.
    - After the upload, Telegram can play the video immediately with the expected duration and resolution.
    - Confirm that FFmpeg remuxes the video with `-c copy`, which preserves the original encoding.
 
 2. Send `.yt <playlist_url>` and confirm the bot reports that playlists are unsupported.
-3. Send `.ytaudio <url>` to get the original audio (`m4a` or `opus`). Send `.ytaudio <url> mp3` to get an `.mp3` file.
+3. Send `.ytaudio <url>` and choose **Original audio** if prompted. Send `.ytaudio <url> mp3` to get an `.mp3` file directly.
 4. Submit more than `MAX_CONCURRENT` tasks, then send `.status`. Confirm it shows active and queued tasks with their progress.
 5. Send `.cancel <id>` for a running task. Confirm that the download stops immediately and that the partial files in `~/.userbot/tmp/<id>` are removed.
 
 ## Stage 3 Manual Test
 
 1. Confirm that `DOWNLOAD_DIR` points to the microSD card, for example `~/storage/external-1/dl`, and has at least `MIN_FREE_GB` of free space.
-2. Send `.mirror <direct_url_to_3gb_file>`.
+2. Send `.mirror <direct_url_to_3gb_file>` and choose **Upload to Telegram** if prompted.
 
    - `aria2c` starts automatically on `127.0.0.1:6800` with `--file-allocation=none`.
    - The bot downloads the file to the SD card. If it exceeds `UPLOAD_LIMIT_MB`, the bot splits it into `.part001`, `.part002`, and so on in `~/.userbot/tmp/<id>` before uploading the parts to Telegram.
@@ -71,17 +71,33 @@ A personal Telegram userbot built with Python `asyncio` and Telethon. It runs ar
 
    - Send `.ls` and confirm it lists the files in `DOWNLOAD_DIR`, their sizes, and the free space.
    - Send `.del <filename>` or `.del all` and confirm the bot deletes the requested files. The bot rejects path traversal such as `../`.
-   - Set `MIN_FREE_GB` higher than the available space, then send `.mirror <url>`. Confirm the bot declines the download immediately.
+   - Set `MIN_FREE_GB` higher than the available space and submit a mirror download. Confirm that it is rejected before downloading.
 
-## Inline Help and Magnet File Selection
+## Inline Controls
 
-The `.help` menu and magnet file picker use the same companion bot. To set one up, create a bot with `/newbot` in `@BotFather` and put its token in `MAGNET_MENU_BOT_TOKEN` in `.env`.
+All inline menus use the companion bot configured in `MAGNET_MENU_BOT_TOKEN`. To set one up, create a bot with `/newbot` in `@BotFather` and put its token in `.env`.
 
 Enable inline mode by sending `/setinline` to `@BotFather`, choosing the companion bot, and entering a prompt such as `Open a userbot menu`. Restart the userbot from Termux with `sv restart userbot` if you use `termux-services`.
 
-Both menus appear as replies in the chat where the owner sends the command. The owner can tap a category in `.help` to view command syntax and descriptions, then tap **Back** to browse another category. The full command list is available as text when inline messages are unavailable.
+The menus appear as replies, and only the userbot owner can use their buttons. Send the command again if a menu expires. Text commands are available in chats that restrict inline messages.
 
-For `.mirror <magnet_link>`, tap a folder name to open it. Use **⬅️** and **➡️** to change pages and **⬆️ Parent folder** to go up one level. Tap the files you want, then tap **Download selected files**. In chats that restrict inline messages, the bot shows a text list with `.files` and `.select` instructions.
+| Command | Buttons |
+| --- | --- |
+| `.help` | Browse command descriptions and syntax by category. |
+| `.status` or `.history [count]` | Page through active or recent tasks. Confirm cancellation or retry an eligible task with a saved source. Bare `.cancel` and `.retry` also open these menus. |
+| `.ls [keyword]` or `.del` | Browse files, sort by name, size, or date, and select an item to create a link or confirm deletion. Type a keyword after `.ls` to filter names. |
+| `.links [page]` or `.unlink` | Browse active links, send one privately, or confirm sharing or revocation. |
+| `.sys` | Refresh system status, ping, or start a speed test with progress. The private owner chat also has log-length presets and a restart confirmation. |
+| `.yt <url>` or `.ytaudio <url>` | Choose a resolution limit or audio format. An explicit resolution or `mp3` starts the download directly. |
+| `.info <url>` | Preview a video, then choose video, audio, or direct-link options. For a standalone preview, type `@your_bot info <url>` in Telegram. |
+| `.mirror <url>` | Choose a Telegram upload or a direct link. For a magnet, open folders and select the files to download. |
+| `.link [url\|filename]` | Browse local files or choose an expiry for a source. An explicit `--ttl` skips the expiry menu. |
+
+Links created in a shared chat go to the owner's private chat by default. To post one in the current chat, use **Share here** in `.links` or add `--share` at the end of `.link`.
+
+Send `.batch` with one URL per line to queue downloads and open task controls. Reply to a `.torrent` attachment with `.mirror` to queue it, or with `.link` to choose its link expiry. Run `.cookie` in Saved Messages.
+
+In the magnet file picker, use **⬅️** and **➡️** to change pages and **⬆️ Parent folder** to go up one level. Tap the files you want, then **Download selected files**. The text picker uses `.files` and `.select`.
 
 ## Cloudflare Tunnel Setup for Direct Links Behind CGNAT
 
@@ -117,7 +133,7 @@ Use a named tunnel for 24/7 operation.
 ## Stage 4 Manual Test
 
 1. Confirm that the file server and `cloudflared` are running and that `PUBLIC_BASE_URL` is set in `.env`.
-2. Send `.link <url>` or `.link <existing_filename>`. The bot returns a URL like `https://.../token/filename` without uploading the file to Telegram.
+2. In Saved Messages, send `.link <url>` or `.link <existing_filename>` and choose an expiry if prompted. The bot returns a URL like `https://.../token/filename`.
 3. Test downloads and resuming from another network, such as mobile data.
 
    ```bash
@@ -168,14 +184,14 @@ Use a named tunnel for 24/7 operation.
 - `.speedtest` measures latency, download speed (10 MB), and upload speed (2 MB) through Cloudflare Speedtest without extra dependencies.
 - `.logs [count]` shows up to 50 lines from the end of `DATA_DIR/userbot.log` (20 by default).
 - `.restart` closes connections cleanly and restarts the bot process.
-- `.history [count]` shows recent tasks from the `tasks` table in `state.db` (10 by default). It includes the ID, type, status, time, source, and any failure message.
+- `.history [count]` shows recent tasks from the `tasks` table in `state.db`. The inline menu offers up to 50 entries by default and shows source and error details in the private owner chat. The text command defaults to 10 entries.
 - `.retry <id>` reruns a `failed` or `cancelled` task using the source saved in the `retry_cmd` column.
 - The bot removes `completed`, `failed`, and `cancelled` tasks from history after `HISTORY_KEEP_DAYS` days. The default is 30. Use `0` to keep all history. Cleanup runs at startup and at most once an hour afterward.
 
 ## File Search, Direct Links, and Downloads
 
 - `.ls [keyword] [--sort name|size|date] [--page N]` lists 10 files or folders per page. Searches are case-insensitive. The default order is by name. Use `size` for largest first or `date` for most recently modified first. For example, `.ls movie --sort size --page 2` opens the second page of results for `movie`.
-- `.link <url|filename> [--ttl duration]` creates a direct link with a lifetime such as `30m`, `2h`, or `1d`. Use `.link "vacation video.mp4" --ttl 2h` for a local file, or reply to a message with a `.torrent` attachment with `.link --ttl 1d`. The default lifetime comes from `LINK_TTL_HOURS`.
+- `.link <url|filename> [--ttl duration] [--share]` creates a direct link with a lifetime such as `30m`, `2h`, or `1d`. Use `.link "vacation video.mp4" --ttl 2h` for a local file, or reply to a message with a `.torrent` attachment with `.link --ttl 1d`. The default lifetime comes from `LINK_TTL_HOURS`.
 - `.links [page]` lists active direct links, their IDs, and the time remaining. Use `.unlink <id>` with an ID from the list to revoke a link.
 - `.info <url>` shows the title, duration, and resolution before download. The thumbnail appears as a photo reply if Telegram can fetch it. Use the URL of a single video, for example `.info https://youtu.be/aqz-KE-bpKQ`.
 - `.batch` queues multiple URLs. Send one URL per line, up to 10 nonempty lines. The bot skips duplicate and invalid URLs. It uses yt-dlp for YouTube URLs and aria2 for other HTTP(S) URLs and magnet links. Each task has its own ID and progress message, and you can manage it with `.status`, `.cancel`, and `.retry`.

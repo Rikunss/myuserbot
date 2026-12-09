@@ -145,7 +145,7 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
 
             try:
                 # Create a link for an existing file.
-                evt1 = FakeEvent(sender_id=42, raw_text=".link archive.zip")
+                evt1 = FakeEvent(sender_id=42, raw_text=".link archive.zip", chat_id=42)
                 await dispatch_message(evt1, ctx)
                 self.assertTrue(evt1.edits)
                 self.assertIn("https://dl.example.com/", evt1.edits[-1])
@@ -153,7 +153,7 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Valid for `12h`", evt1.edits[-1])
 
                 # Test filenames with spaces, a custom TTL, and command-based revocation.
-                custom = FakeEvent(sender_id=42, raw_text='.link "old archive.zip" --ttl 30m')
+                custom = FakeEvent(sender_id=42, raw_text='.link "old archive.zip" --ttl 30m', chat_id=42)
                 before = time.time()
                 await dispatch_message(custom, ctx)
                 after = time.time()
@@ -168,7 +168,7 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("ttl", invalid.edits[-1].lower())
                 self.assertEqual(store.list_active(limit=5), active_links)
 
-                links = FakeEvent(sender_id=42, raw_text=".links")
+                links = FakeEvent(sender_id=42, raw_text=".links", chat_id=42)
                 self.assertTrue(await dispatch_message(links, ctx))
                 self.assertIn(entry.token, links.edits[-1])
                 unlink = FakeEvent(sender_id=42, raw_text=f".unlink {entry.token}")
@@ -176,7 +176,7 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(store.resolve_request(entry.token, quoted.name))
 
                 # Download a remote file and create a link with a custom TTL.
-                evt2 = FakeEvent(sender_id=42, raw_text=".link https://example.com/remote.iso --ttl 2h")
+                evt2 = FakeEvent(sender_id=42, raw_text=".link https://example.com/remote.iso --ttl 2h", chat_id=42)
                 aria2_download = AsyncMock(return_value=downloaded)
                 before = time.time()
                 with patch("bot.handlers.download_via_aria2", aria2_download):

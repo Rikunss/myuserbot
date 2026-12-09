@@ -408,6 +408,8 @@ class TaskQueue:
             return False, f"Task `{task_id}` was not found."
         if task.status in TERMINAL_STATUSES:
             return False, f"Task `{task_id}` is already `{task.status}`."
+        if task.cancel_event.is_set():
+            return False, f"Task `{task.id}` is already being cancelled."
 
         task.cancel_event.set()
         for hook in list(task.cancel_hooks):

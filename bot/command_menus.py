@@ -1,0 +1,454 @@
+"""Interactive task, file, direct-link, and system controls."""
+
+from __future__ import annotations
+
+import math
+import time
+from functools import partial
+from pathlib import Path
+from typing import Any, Callable, TypeVar
+from urllib.parse import quote
+
+from .fileserver import LinkEntry
+from .handlers import (
+    FILE_PAGE_SIZE,
+    LINK_PAGE_SIZE,
+    LINK_TTL_PRESETS,
+    RETRYABLE_STATUSES,
+    AppContext,
+    _create_links_for_target,
+    _format_links_reply,
+    _parse_link_args,
+    format_recent_logs,
+    format_system_status,
+    handle_ping,
+    handle_restart,
+    handle_retry,
+    handle_speedtest,
+    parse_links_page,
+    parse_listing_args,
+    send_private_links,
+)
+from .inline_menu import MenuAction, MenuButton, MenuClick, MenuPage, display_name, is_owner_chat, open_inline_menu
+from .storage import delete_download, format_bytes, format_duration, list_downloads, resolve_safe_download_path
+
+TASK_PAGE_SIZE = 5
+PageItem = TypeVar("PageItem")
+
+
+def _page(items: list[PageItem], number: int, size: int) -> tuple[list[PageItem], int, int]:
+    pages = max(1, (len(items) + size - 1) // size)
+    number = min(number, pages)
+    start = (number - 1) * size
+    return items[start : start + size], number, pages
+
+
+def _navigation(number: int, has_next: bool, select: Callable[[int], MenuAction]) -> list[MenuButton]:
+    buttons = []
+    if number > 1:
+        buttons.append(("Previous", select(number - 1)))
+    buttons.append(("Refresh", select(number)))
+    if has_next:
+        buttons.append(("Next", select(number + 1)))
+    return buttons
+
+
+def _confirmation(text: str, label: str, action: MenuAction, back: MenuAction) -> MenuPage:
+    return MenuPage(text, [[("Back", back), (label, action)]])
+
+
+def _task_page(
+    ctx: AppContext, origin: Any, *, history: bool, page: int, limit: int, notice: str = "",
+) -> MenuPage:
+    if ctx.queue is None:
+        return MenuPage("The task queue is unavailable.")
+    heading = "Task History" if history else "Active Tasks"
+    lines = [f"**{heading}**"]
+    if notice:
+        lines.append(notice)
+    rows = []
+    if history:
+        records, page, pages = _page(ctx.queue.list_history(limit), page, TASK_PAGE_SIZE)
+        if not records:
+            lines.append("There are no recent tasks.")
+        for record in records:
+            task_id = record["id"]
+            created = time.strftime("%d-%m %H:%M", time.localtime(float(record["created_at"])))
+            lines.append(f"• `{task_id}` — {record['kind']} · {record['status']} · {created}")
+            if is_owner_chat(origin, ctx) and record["source"]:
+                lines.append(f"  `{display_name(record['source'], 60)}`")
+                if record["status"] == "failed" and record["error"]:
+                    lines.append(f"  `{display_name(record['error'], 80)}`")
+            if record["status"] in RETRYABLE_STATUSES and record["retry_cmd"]:
+                rows.append([(f"Retry {task_id}", partial(_retry_task, task_id=task_id, page=page, limit=limit))])
+    else:
+        tasks, page, pages = _page(ctx.queue.get_active_tasks(), page, TASK_PAGE_SIZE)
+        if not tasks:
+            lines.append("There are no running or queued tasks.")
+        for task in tasks:
+            detail = task.status
+            if task.snapshot is not None and task.snapshot.total > 0:
+                detail = f"{task.snapshot.stage} · {task.snapshot.percent:.1f}%"
+            lines.append(f"• `{task.id}` — {task.kind} · {detail}")
+            rows.append([(f"Cancel {task.id}", partial(_confirm_cancel, task_id=task.id, page=page))])
+    if pages > 1:
+        lines.append(f"Page {page}/{pages}")
+    rows.append(_navigation(page, page < pages, lambda number: partial(
+        show_tasks, history=history, page=number, limit=limit,
+    )))
+    rows.append([("Active tasks" if history else "History", partial(show_tasks, history=not history, limit=limit))])
+    return MenuPage("\n".join(lines), rows)
+
+
+async def show_tasks(
+    click: MenuClick, *, history: bool = False, page: int = 1, limit: int = 50, notice: str = "",
+) -> None:
+    await click.show(_task_page(click.ctx, click.origin, history=history, page=page, limit=limit, notice=notice))
+
+
+async def open_tasks_menu(
+    origin: Any, ctx: AppContext, *, history: bool = False, limit: int = 50,
+) -> bool:
+    if ctx.queue is None:
+        return False
+    return await open_inline_menu(origin, ctx, _task_page(ctx, origin, history=history, page=1, limit=limit))
+
+
+async def _confirm_cancel(click: MenuClick, *, task_id: str, page: int) -> None:
+    await click.show(_confirmation(
+        f"Cancel task `{task_id}` and remove its partial files?",
+        "Cancel task", partial(_cancel_task, task_id=task_id, page=page), partial(show_tasks, page=page),
+    ))
+
+
+async def _cancel_task(click: MenuClick, *, task_id: str, page: int) -> None:
+    await click.show(MenuPage(f"Cancelling task `{task_id}`..."))
+    queue = click.ctx.queue
+    if queue is not None:
+        _, notice = await queue.cancel(task_id)
+        await show_tasks(click, page=page, notice=notice)
+
+
+async def _retry_task(click: MenuClick, *, task_id: str, page: int, limit: int) -> None:
+    await click.show(MenuPage(f"Preparing a retry for `{task_id}`..."))
+    progress = await click.origin.reply("Preparing retry...")
+    task = await handle_retry(progress, task_id, click.ctx)
+    notice = f"Queued retry `{task.id}`." if task is not None else "See the retry message for details."
+    await show_tasks(click, history=True, page=page, limit=limit, notice=notice)
+
+
+def _file_page(
+    ctx: AppContext, *, query: str, sort_by: str, page: int, notice: str = "",
+) -> MenuPage:
+    entries, info = list_downloads(ctx.config.download_dir, query=query, sort_by=sort_by)
+    entries, page, pages = _page(entries, page, FILE_PAGE_SIZE)
+    lines = [f"**Download Folder** · Page {page}/{pages}"]
+    if query:
+        lines.append(f"Search `{display_name(query)}`")
+    if info is not None:
+        lines.append(f"{format_bytes(info.free)} available")
+    if not entries:
+        lines.append("No matching files or folders." if query else "The folder is empty.")
+    if notice:
+        lines.append(notice)
+    back = partial(_show_files, query=query, sort_by=sort_by, page=page)
+    rows = [
+        [(f"{display_name(name, 42)}{'/' if folder else ''} · {format_bytes(size)}",
+          partial(_show_file, name=name, back=back))]
+        for name, size, folder in entries
+    ]
+    rows.append([
+        (f"{key.title()}{' ✓' if key == sort_by else ''}", partial(_show_files, query=query, sort_by=key))
+        for key in ("name", "size", "date")
+    ])
+    rows.append(_navigation(page, page < pages, lambda number: partial(
+        _show_files, query=query, sort_by=sort_by, page=number,
+    )))
+    if ctx.fileserver is not None:
+        rows.append([("Active links", _show_links)])
+    return MenuPage("\n".join(lines), rows)
+
+
+async def _show_files(
+    click: MenuClick, *, query: str = "", sort_by: str = "name", page: int = 1, notice: str = "",
+) -> None:
+    await click.show(_file_page(click.ctx, query=query, sort_by=sort_by, page=page, notice=notice))
+
+
+async def open_files_menu(origin: Any, ctx: AppContext, args: str = "") -> bool:
+    try:
+        query, sort_by, page = parse_listing_args(args)
+    except ValueError:
+        return False
+    return await open_inline_menu(origin, ctx, _file_page(ctx, query=query, sort_by=sort_by, page=page))
+
+
+def _get_file(ctx: AppContext, name: str, *, exact: bool = True) -> Path | None:
+    path = resolve_safe_download_path(ctx.config.download_dir, name, exact=exact)
+    return path if path is not None and (path.is_file() or path.is_dir()) else None
+
+
+async def _show_file(click: MenuClick, *, name: str, back: MenuAction) -> None:
+    path = _get_file(click.ctx, name)
+    if path is None:
+        await click.show(MenuPage("This item is no longer available.", [[("Back", back)]]))
+        return
+    buttons = [("Delete", partial(_confirm_delete, name=name, back=back))]
+    if click.ctx.fileserver is not None:
+        buttons.insert(0, ("Create direct link", partial(_choose_local_expiry, path=path, back=back)))
+    await click.show(MenuPage(f"**Download item**\n`{display_name(name)}`", [buttons, [("Back", back)]]))
+
+
+def _file_identity(path: Path) -> tuple[int, int, int, int]:
+    stats = path.stat()
+    return stats.st_dev, stats.st_ino, stats.st_mtime_ns, stats.st_size
+
+
+async def _confirm_delete(click: MenuClick, *, name: str, back: MenuAction) -> None:
+    path = _get_file(click.ctx, name)
+    try:
+        identity = _file_identity(path) if path is not None else None
+    except OSError:
+        identity = None
+    if identity is None or path is None:
+        await click.show(MenuPage("This item is no longer available.", [[("Back", back)]]))
+        return
+    await click.show(_confirmation(
+        f"Delete `{display_name(path.name)}` from the download folder?",
+        "Delete permanently", partial(_delete_file, name=name, path=path, identity=identity, back=back), back,
+    ))
+
+
+async def _delete_file(
+    click: MenuClick, *, name: str, path: Path, identity: tuple[int, int, int, int], back: MenuAction,
+) -> None:
+    await click.show(MenuPage("Deleting the selected item..."))
+    try:
+        if _get_file(click.ctx, name) != path or _file_identity(path) != identity:
+            notice = "The item changed. Open it again to confirm deletion."
+        else:
+            _, notice = delete_download(click.ctx.config.download_dir, name, exact=True)
+    except OSError:
+        notice = "Could not delete the selected item."
+    await click.show(MenuPage(notice, [[("Back to files", back)]]))
+
+
+def link_expiry_page(
+    text: str, select: Callable[[str | None], MenuAction], *, default_hours: float, back: MenuAction | None = None,
+) -> MenuPage:
+    rows = [
+        [(f"Default ({default_hours:g}h)", select(None))],
+        [(ttl, select(ttl)) for ttl in LINK_TTL_PRESETS],
+    ]
+    if back is not None:
+        rows.append([("Back", back)])
+    return MenuPage(f"{text}\n\nChoose when the link expires.", rows)
+
+
+def _local_expiry_page(path: Path, origin: Any, ctx: AppContext, back: MenuAction) -> MenuPage:
+    title = f"**Create direct link**\n`{display_name(path.name)}`"
+    if not is_owner_chat(origin, ctx):
+        title += "\nThe link will be sent to your private chat."
+    assert ctx.fileserver is not None
+    return link_expiry_page(
+        title, lambda ttl: partial(_create_local_link, path=path, ttl=ttl, back=back),
+        default_hours=ctx.fileserver.ttl_hours, back=back,
+    )
+
+
+async def _choose_local_expiry(click: MenuClick, *, path: Path, back: MenuAction) -> None:
+    await click.show(_local_expiry_page(path, click.origin, click.ctx, back))
+
+
+async def open_local_link_menu(origin: Any, ctx: AppContext, name: str) -> bool:
+    path = _get_file(ctx, name, exact=False)
+    if path is None or ctx.fileserver is None:
+        return False
+    return await open_inline_menu(origin, ctx, _local_expiry_page(path, origin, ctx, _show_files))
+
+
+async def _create_local_link(click: MenuClick, *, path: Path, ttl: str | None, back: MenuAction) -> None:
+    await click.show(MenuPage("Creating the direct link..."))
+    fileserver = click.ctx.fileserver
+    assert fileserver is not None
+    _, ttl_hours, _, _ = _parse_link_args(f"--ttl {ttl}" if ttl else "", fileserver.ttl_hours)
+    try:
+        root = click.ctx.config.download_dir.resolve()
+        if _get_file(click.ctx, str(path.relative_to(root))) != path:
+            raise ValueError
+        entries = _create_links_for_target(path, fileserver, ttl_hours)
+        text = _format_links_reply(entries, fileserver, path.name, ttl_hours) if entries else "No shareable files found."
+    except (OSError, ValueError):
+        text = "This item is no longer available for sharing."
+    else:
+        if entries and not is_owner_chat(click.origin, click.ctx):
+            text = await send_private_links(click.ctx, text)
+    await click.show(MenuPage(text, [[("Back to files", back), ("Active links", _show_links)]]))
+
+
+def _links_page(ctx: AppContext, page: int, notice: str = "") -> MenuPage:
+    if ctx.fileserver is None:
+        return MenuPage("The file server is unavailable.")
+    entries = ctx.fileserver.store.list_active(limit=LINK_PAGE_SIZE + 1, offset=(page - 1) * LINK_PAGE_SIZE)
+    lines = [f"**Active Direct Links** · Page {page}"]
+    if not entries:
+        lines.append("There are no active links on this page.")
+    if notice:
+        lines.append(notice)
+    rows = [
+        [(f"{display_name(entry.filename, 40)} · {_time_left(entry)}",
+          partial(_show_link, entry=entry, page=page))]
+        for entry in entries[:LINK_PAGE_SIZE]
+    ]
+    rows.append(_navigation(page, len(entries) > LINK_PAGE_SIZE, lambda number: partial(_show_links, page=number)))
+    rows.append([("Browse files", _show_files)])
+    return MenuPage("\n".join(lines), rows)
+
+
+async def _show_links(click: MenuClick, *, page: int = 1, notice: str = "") -> None:
+    await click.show(_links_page(click.ctx, page, notice))
+
+
+def _time_left(entry: LinkEntry) -> str:
+    remaining = entry.expires_at - time.time()
+    return format_duration(remaining) if math.isfinite(remaining) else "no expiration"
+
+
+def _active_link_url(ctx: AppContext, entry: LinkEntry) -> str | None:
+    server = ctx.fileserver
+    if server is None or server.store.resolve_request(entry.token, quote(entry.filename, safe="")) is None:
+        return None
+    return server.build_url(entry)
+
+
+async def _show_link(click: MenuClick, *, entry: LinkEntry, page: int) -> None:
+    back = partial(_show_links, page=page)
+    url = _active_link_url(click.ctx, entry)
+    lines = [f"**Direct link**\n`{display_name(entry.filename)}`", f"Remaining {_time_left(entry)}"]
+    rows = []
+    if url is None:
+        lines.append("The file or link is unavailable.")
+    elif is_owner_chat(click.origin, click.ctx):
+        lines.append(url)
+    else:
+        rows.append([
+            ("Send link privately", partial(_send_active_link, entry=entry, page=page)),
+            ("Share here", partial(_confirm_share, entry=entry, page=page)),
+        ])
+    rows.append([("Back", back), ("Revoke", partial(_confirm_revoke, entry=entry, page=page))])
+    await click.show(MenuPage("\n".join(lines), rows))
+
+
+async def _send_active_link(click: MenuClick, *, entry: LinkEntry, page: int) -> None:
+    await click.show(MenuPage("Retrieving the direct link..."))
+    url = _active_link_url(click.ctx, entry)
+    notice = (
+        await send_private_links(click.ctx, f"`{display_name(entry.filename)}`\n{url}")
+        if url is not None else "The file or link is unavailable."
+    )
+    await click.show(MenuPage(notice, [[("Back to links", partial(_show_links, page=page))]]))
+
+
+async def _confirm_share(click: MenuClick, *, entry: LinkEntry, page: int) -> None:
+    await click.show(_confirmation(
+        f"Share the link for `{display_name(entry.filename)}` in this chat?",
+        "Share link", partial(_share_active_link, entry=entry, page=page), partial(_show_link, entry=entry, page=page),
+    ))
+
+
+async def _share_active_link(click: MenuClick, *, entry: LinkEntry, page: int) -> None:
+    await click.show(MenuPage("Preparing the direct link..."))
+    url = _active_link_url(click.ctx, entry)
+    if url is None:
+        notice = "The file or link is unavailable."
+    else:
+        await click.origin.reply(f"`{display_name(entry.filename)}`\n{url}", link_preview=False)
+        notice = "Shared the link in this chat."
+    await _show_links(click, page=page, notice=notice)
+
+
+async def _confirm_revoke(click: MenuClick, *, entry: LinkEntry, page: int) -> None:
+    await click.show(_confirmation(
+        f"Revoke the direct link for `{display_name(entry.filename)}`?",
+        "Revoke link", partial(_revoke_link, token=entry.token, page=page), partial(_show_link, entry=entry, page=page),
+    ))
+
+
+async def _revoke_link(click: MenuClick, *, token: str, page: int) -> None:
+    await click.show(MenuPage("Revoking the selected link..."))
+    server = click.ctx.fileserver
+    revoked = server is not None and server.store.revoke(token)
+    await _show_links(click, page=page, notice="Direct link revoked." if revoked else "The link is no longer active.")
+
+
+async def _system_page(origin: Any, ctx: AppContext) -> MenuPage:
+    rows = [[("Refresh", _show_system), ("Ping", _ping), ("Speed test", _speedtest)]]
+    if is_owner_chat(origin, ctx):
+        rows.append([("Logs", _show_logs), ("Restart", _confirm_restart)])
+    return MenuPage(await format_system_status(ctx), rows)
+
+
+async def _show_system(click: MenuClick) -> None:
+    await click.show(await _system_page(click.origin, click.ctx))
+
+
+async def _ping(click: MenuClick) -> None:
+    await handle_ping(click)
+    await click.show(MenuPage(click.menu.page.text, [[("Back to system", _show_system)]]))
+
+
+async def _speedtest(click: MenuClick) -> None:
+    await click.show(MenuPage("Starting the speed test..."))
+    await handle_speedtest(click)
+    await click.show(MenuPage(click.menu.page.text, [[("Back to system", _show_system)]]))
+
+
+def _logs_page(ctx: AppContext, count: int) -> MenuPage:
+    return MenuPage(format_recent_logs(ctx, count), [
+        [(f"{preset} lines", partial(_show_logs, count=preset)) for preset in (10, 20, 50)],
+        [("Back to system", _show_system)],
+    ])
+
+
+async def _show_logs(click: MenuClick, *, count: int = 20) -> None:
+    if is_owner_chat(click.origin, click.ctx):
+        await click.show(_logs_page(click.ctx, count))
+
+
+def _restart_page() -> MenuPage:
+    return _confirmation("Restart the userbot?", "Restart userbot", _restart, _show_system)
+
+
+async def _confirm_restart(click: MenuClick) -> None:
+    if is_owner_chat(click.origin, click.ctx):
+        await click.show(_restart_page())
+
+
+async def _restart(click: MenuClick) -> None:
+    if is_owner_chat(click.origin, click.ctx):
+        await handle_restart(click, click.ctx)
+
+
+async def open_command_menu(origin: Any, ctx: AppContext, cmd: str, args: str) -> bool:
+    if cmd == "status" or (cmd == "cancel" and not args):
+        return await open_tasks_menu(origin, ctx)
+    if cmd == "history" or (cmd == "retry" and not args):
+        token = args.split()[0] if args else "50"
+        if token.isdigit():
+            return await open_tasks_menu(origin, ctx, history=True, limit=int(token))
+    if cmd == "ls" or (cmd == "del" and not args):
+        return await open_files_menu(origin, ctx, args)
+    if (cmd == "links" or (cmd == "unlink" and not args)) and ctx.fileserver is not None:
+        try:
+            page = parse_links_page(args)
+        except ValueError:
+            return False
+        return await open_inline_menu(origin, ctx, _links_page(ctx, page))
+    if cmd == "sys":
+        return await open_inline_menu(origin, ctx, await _system_page(origin, ctx))
+    if is_owner_chat(origin, ctx):
+        if cmd == "logs":
+            token = args.split()[0] if args else "20"
+            if token.isdigit():
+                return await open_inline_menu(origin, ctx, _logs_page(ctx, int(token)))
+    return False

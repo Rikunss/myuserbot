@@ -135,6 +135,10 @@ async def run_bot() -> int:
             await client.disconnect()
     finally:
         await queue.stop()
+        lookup = ctx.inline_info_lookup
+        if lookup is not None:
+            lookup.cancel()
+            await asyncio.gather(lookup, return_exceptions=True)
         if ctx.magnet_menu_bot is not None:
             await ctx.magnet_menu_bot.disconnect()
         await fileserver.stop()

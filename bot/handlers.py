@@ -21,6 +21,7 @@ from .config import Config
 from .cookies import MAX_COOKIE_FILE_BYTES, CookieInputError, parse_youtube_cookies, write_youtube_cookies
 from .fileserver import FileServer, LinkEntry, is_path_within_dir
 from .inline_bot import send_inline_menu
+from .inline_menu import InlineMenu, display_name, is_owner_chat
 from .magnet_menu import MagnetSelection, format_magnet_page, get_magnet_page
 from .media import prepare_upload_paths
 from .mirror import Aria2Client, TorrentFile, download_via_aria2
@@ -73,6 +74,7 @@ except ImportError:  # pragma: no cover - fallback for tests without Telethon
 logger = logging.getLogger("userbot.handlers")
 FILE_PAGE_SIZE = 10
 LINK_PAGE_SIZE = 10
+LINK_TTL_PRESETS = ("30m", "2h", "1d")
 MAX_BATCH_URLS = 10
 HELP_TITLE = "**Telegram Mirror Userbot Commands**"
 
@@ -95,6 +97,8 @@ class AppContext:
     magnet_selections: dict[str, MagnetSelection] = field(default_factory=dict)
     magnet_menu_bot: Any = None
     magnet_menu_username: str | None = None
+    inline_menus: dict[str, InlineMenu] = field(default_factory=dict)
+    inline_info_lookup: asyncio.Task[dict] | None = None
 
 
 def parse_command(text: str | None, prefix: str) -> tuple[str, str] | None:
@@ -169,7 +173,7 @@ def _help_sections(prefix: str) -> dict[str, tuple[str, str]]:
         ),
         "links": (
             "Direct Links",
-            f"`{p}link <url|filename> [--ttl 2h]` — Create a direct link with an expiration time\n"
+            f"`{p}link [url|filename] [--ttl 2h] [--share]` — Create or explicitly share a direct link\n"
             f"`{p}links [page]` — Show active direct links and their remaining time\n"
             f"`{p}unlink <id>` — Revoke a direct link",
         ),
@@ -237,8 +241,8 @@ async def handle_ping(event: Any) -> None:
     await safe_edit(event, f"Pong! `{elapsed_ms:.1f} ms`")
 
 
-async def handle_sys(event: Any, ctx: AppContext) -> None:
-    """Show system information with combined storage details."""
+async def format_system_status(ctx: AppContext) -> str:
+    """Build the system summary for the text command and inline controls."""
     uptime_s = time.monotonic() - ctx.started_at
     internal_info = get_storage_info(ctx.config.data_dir)
     download_info = get_storage_info(ctx.config.download_dir)
@@ -305,7 +309,11 @@ async def handle_sys(event: Any, ctx: AppContext) -> None:
         f"aria2: `{aria_state}` | FileServer: `{fs_state}`"
     )
 
-    await safe_edit(event, "\n".join(lines))
+    return "\n".join(lines)
+
+
+async def handle_sys(event: Any, ctx: AppContext) -> None:
+    await safe_edit(event, await format_system_status(ctx))
 
 
 def _make_reporter(task: TaskRecord, event: Any) -> ProgressReporter:
@@ -473,7 +481,7 @@ async def handle_yt(event: Any, args: str, ctx: AppContext, *, audio_only: bool)
     return task
 
 
-async def _extract_torrent_reply(event: Any) -> tuple[bytes, str] | None:
+async def get_torrent_reply(event: Any) -> tuple[Any, str] | None:
     if not hasattr(event, "get_reply_message"):
         return None
     reply = await event.get_reply_message()
@@ -484,10 +492,18 @@ async def _extract_torrent_reply(event: Any) -> tuple[bytes, str] | None:
     mime = (getattr(file_obj, "mime_type", None) or "").lower()
     if not name.lower().endswith(".torrent") and mime != "application/x-bittorrent":
         return None
+    return reply, (name or "reply.torrent")
+
+
+async def _extract_torrent_reply(event: Any) -> tuple[bytes, str] | None:
+    torrent = await get_torrent_reply(event)
+    if torrent is None:
+        return None
+    reply, name = torrent
     data = await reply.download_media(file=bytes)
     if not data:
         return None
-    return bytes(data), (name or "reply.torrent")
+    return bytes(data), name
 
 
 async def handle_mirror(event: Any, args: str, ctx: AppContext) -> TaskRecord | None:
@@ -667,24 +683,29 @@ async def handle_select(event: Any, args: str, ctx: AppContext) -> None:
     await safe_edit(event, f"Task `{task_id.lower()}` will download the selected files ({len(indices)}).")
 
 
-async def handle_ls(event: Any, args: str, ctx: AppContext) -> None:
-    """Search and sort the contents of DOWNLOAD_DIR and show one page."""
+def parse_listing_args(args: str) -> tuple[str, str, int]:
     page = 1
     sort_by = "name"
     search_terms: list[str] = []
+    tokens = iter(shlex.split(args))
+    for token in tokens:
+        if token == "--page":
+            page = int(next(tokens, ""))
+        elif token == "--sort":
+            sort_by = next(tokens, "").lower()
+        elif token.startswith("--"):
+            raise ValueError("Unknown option")
+        else:
+            search_terms.append(token)
+    if page < 1 or sort_by not in {"name", "size", "date"}:
+        raise ValueError("Invalid page or sort order")
+    return " ".join(search_terms), sort_by, page
+
+
+async def handle_ls(event: Any, args: str, ctx: AppContext) -> None:
+    """Search and sort the contents of DOWNLOAD_DIR and show one page."""
     try:
-        tokens = iter(shlex.split(args))
-        for token in tokens:
-            if token == "--page":
-                page = int(next(tokens, ""))
-            elif token == "--sort":
-                sort_by = next(tokens, "").lower()
-            elif token.startswith("--"):
-                raise ValueError("Unknown option")
-            else:
-                search_terms.append(token)
-        if page < 1 or sort_by not in {"name", "size", "date"}:
-            raise ValueError("Invalid page or sort order")
+        query, sort_by, page = parse_listing_args(args)
     except ValueError:
         await safe_edit(
             event,
@@ -692,7 +713,6 @@ async def handle_ls(event: Any, args: str, ctx: AppContext) -> None:
         )
         return
 
-    query = " ".join(search_terms)
     entries, info = list_downloads(ctx.config.download_dir, query=query, sort_by=sort_by)
     if not entries:
         if query:
@@ -783,6 +803,17 @@ def _thumbnail_url(metadata: dict) -> str | None:
     return first_url
 
 
+def format_media_info(metadata: dict) -> str:
+    title = " ".join(str(metadata.get("title") or "").replace("`", "'").split())[:240] or "Untitled"
+    seconds = media_duration(metadata)
+    duration = format_duration(seconds) if seconds is not None else "unknown"
+    heights = ", ".join(f"{height}p" for height in available_video_heights(metadata))
+    return (
+        f"**Media Info**\nTitle: `{title}`\nDuration: `{duration}`\n"
+        f"Video resolutions: `{heights or 'unknown'}`"
+    )
+
+
 async def handle_info(event: Any, args: str, ctx: AppContext) -> None:
     """Show metadata and a thumbnail for one media item."""
     url = args.strip()
@@ -800,20 +831,18 @@ async def handle_info(event: Any, args: str, ctx: AppContext) -> None:
         await safe_edit(event, f"Could not load the preview ({exc}).")
         return
 
-    title = " ".join(str(metadata.get("title") or "").split())[:240] or "Untitled"
-    seconds = media_duration(metadata)
-    duration = format_duration(seconds) if seconds is not None else "unknown"
-    heights = ", ".join(f"{height}p" for height in available_video_heights(metadata))
-    text = (
-        f"**Media Info**\nTitle: `{title}`\nDuration: `{duration}`\n"
-        f"Video resolutions: `{heights or 'unknown'}`"
-    )
-    edited = await safe_edit(event, text)
+    text = format_media_info(metadata)
+    shown_inline = False
+    if ctx.client is not None and ctx.magnet_menu_username and ctx.queue is not None:
+        from .download_menus import open_media_menu
+
+        shown_inline = await open_media_menu(event, ctx, url, text, available_video_heights(metadata))
+    edited = await safe_edit(event, "Media preview in the reply." if shown_inline else text)
     thumbnail = _thumbnail_url(metadata)
     if thumbnail is not None and InputMediaPhotoExternal is not None:
         try:
             # Telegram fetches the image from the metadata URL and sends it as a photo reply.
-            await event.reply("" if edited else text, file=InputMediaPhotoExternal(thumbnail))
+            await event.reply("" if edited or shown_inline else text, file=InputMediaPhotoExternal(thumbnail))
         except Exception as exc:
             logger.warning("Could not show the thumbnail in Telegram (%s).", type(exc).__name__)
 
@@ -874,7 +903,7 @@ async def handle_cookie(event: Any, args: str, ctx: AppContext) -> None:
     await safe_edit(event, status)
 
 
-async def handle_batch(event: Any, args: str, ctx: AppContext) -> None:
+async def handle_batch(event: Any, args: str, ctx: AppContext) -> int | None:
     """Queue a separate task and create a progress message for each URL."""
     urls = [line.strip() for line in args.splitlines() if line.strip()]
     if not urls or len(urls) > MAX_BATCH_URLS:
@@ -934,17 +963,22 @@ async def handle_batch(event: Any, args: str, ctx: AppContext) -> None:
 
     heading = f"**Batch** · {queued}/{len(urls)} URLs queued"
     await safe_edit(event, "\n".join([heading, *results]))
+    return queued
 
 
-def _parse_link_args(args: str, default_ttl_hours: float) -> tuple[str, float, str | None]:
-    """Parse the trailing TTL option while preserving spaces and apostrophes in filenames."""
+def _parse_link_args(args: str, default_ttl_hours: float) -> tuple[str, float, str | None, bool]:
+    """Parse trailing options while preserving quoted filenames."""
     source = args.strip()
+    share_flag = re.search(r"(?:^|\s)--share$", source)
+    if share_flag is not None:
+        source = source[: share_flag.start()].rstrip()
+    share = share_flag is not None
     if len(source) >= 2 and source[0] in "\"'" and source[-1] == source[0]:
-        return source[1:-1], default_ttl_hours, None
+        return source[1:-1], default_ttl_hours, None, share
 
     match = re.search(r"(?:^|\s)--ttl(?:\s+(\S+))?$", source)
     if match is None:
-        return source, default_ttl_hours, None
+        return source, default_ttl_hours, None, share
 
     ttl_arg = (match.group(1) or "").lower()
     duration = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([mhd])", ttl_arg)
@@ -959,13 +993,13 @@ def _parse_link_args(args: str, default_ttl_hours: float) -> tuple[str, float, s
     source = source[: match.start()].rstrip()
     if len(source) >= 2 and source[0] in "\"'" and source[-1] == source[0]:
         source = source[1:-1]
-    return source, ttl_hours, ttl_arg
+    return source, ttl_hours, ttl_arg, share
 
 
 def _format_links_reply(
     entries: list[LinkEntry], fileserver: FileServer, target_name: str, ttl_hours: float
 ) -> str:
-    lines = [f"**Direct Link** (`{target_name}`)", f"• Valid for `{ttl_hours:g}h`"]
+    lines = [f"**Direct Link** (`{display_name(target_name)}`)", f"• Valid for `{ttl_hours:g}h`"]
     if not fileserver.public_base_url:
         lines.append("• Using a local URL because `PUBLIC_BASE_URL` is blank in `.env`.")
     chars_left = 3500 - sum(len(line) + 1 for line in lines)
@@ -973,7 +1007,7 @@ def _format_links_reply(
     for entry in entries[:20]:
         url = fileserver.build_url(entry)
         size = format_bytes(entry.file_path.stat().st_size) if entry.file_path.is_file() else "?"
-        line = f"• `{entry.filename}` ({size}):\n{url}"
+        line = f"• `{display_name(entry.filename)}` ({size}):\n{url}"
         if len(line) + 1 > chars_left:
             break
         lines.append(line)
@@ -994,15 +1028,24 @@ def _create_links_for_target(target_path: Path, fileserver: FileServer, ttl_hour
     return [fileserver.store.create_link(target_path, ttl_hours)]
 
 
-async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
+async def send_private_links(ctx: AppContext, text: str) -> str:
+    try:
+        await ctx.client.send_message(ctx.owner_id, text, link_preview=False)
+    except Exception as exc:
+        logger.warning("Could not send a direct link privately (%s).", type(exc).__name__)
+        return f"Open `{ctx.config.cmd_prefix}links` in your private chat to retrieve the link."
+    return "Sent the direct link information to your private chat."
+
+
+async def handle_link(event: Any, args: str, ctx: AppContext, *, reply_event: Any = None) -> TaskRecord | None:
     """Create direct links for .link without uploading files to Telegram."""
     if ctx.fileserver is None:
         await safe_edit(event, "The file server is unavailable.")
         return
 
-    usage = f"Use `{ctx.config.cmd_prefix}link <url|filename> [--ttl 2h]`."
+    usage = f"Use `{ctx.config.cmd_prefix}link <url|filename> [--ttl 2h] [--share]` or reply to a `.torrent` file."
     try:
-        raw, ttl_hours, ttl_arg = _parse_link_args(args, ctx.fileserver.ttl_hours)
+        raw, ttl_hours, ttl_arg, share = _parse_link_args(args, ctx.fileserver.ttl_hours)
     except ValueError as exc:
         await safe_edit(event, str(exc))
         return
@@ -1014,8 +1057,13 @@ async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
     torrent_bytes: bytes | None = None
     source_label = raw
 
+    async def _result_text(summary: str) -> str:
+        if not share and not is_owner_chat(event, ctx):
+            return await send_private_links(ctx, summary)
+        return summary
+
     if not raw:
-        torrent_data = await _extract_torrent_reply(event)
+        torrent_data = await _extract_torrent_reply(reply_event if reply_event is not None else event)
         if torrent_data is None:
             await safe_edit(event, usage)
             return
@@ -1035,7 +1083,8 @@ async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
         if not entries:
             await safe_edit(event, f"There are no shareable files in `{raw}`.")
             return
-        await safe_edit(event, _format_links_reply(entries, ctx.fileserver, existing.name, ttl_hours))
+        summary = await _result_text(_format_links_reply(entries, ctx.fileserver, existing.name, ttl_hours))
+        await safe_edit(event, summary)
         return
 
     # Download the file before creating a direct link.
@@ -1077,7 +1126,7 @@ async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
             )
 
         entries = _create_links_for_target(out_path, ctx.fileserver, ttl_hours)
-        return _format_links_reply(entries, ctx.fileserver, out_path.name, ttl_hours)
+        return await _result_text(_format_links_reply(entries, ctx.fileserver, out_path.name, ttl_hours))
 
     async def _on_finish(summary: str) -> None:
         await safe_edit(event, summary)
@@ -1091,6 +1140,14 @@ async def handle_link(event: Any, args: str, ctx: AppContext) -> None:
         retry_cmd=retry_cmd if remote else None,
     )
     await safe_edit(event, f"Queued task `{task.id}` (`link`).")
+    return task
+
+
+def parse_links_page(args: str) -> int:
+    page = int(args or "1")
+    if not 1 <= page <= sys.maxsize // LINK_PAGE_SIZE:
+        raise ValueError("Page out of range")
+    return page
 
 
 async def handle_links(event: Any, args: str, ctx: AppContext) -> None:
@@ -1099,9 +1156,7 @@ async def handle_links(event: Any, args: str, ctx: AppContext) -> None:
         await safe_edit(event, "The file server is unavailable.")
         return
     try:
-        page = int(args or "1")
-        if not 1 <= page <= sys.maxsize // LINK_PAGE_SIZE:
-            raise ValueError("Page out of range")
+        page = parse_links_page(args)
     except ValueError:
         await safe_edit(event, f"Use `{ctx.config.cmd_prefix}links [page]`.")
         return
@@ -1127,7 +1182,10 @@ async def handle_links(event: Any, args: str, ctx: AppContext) -> None:
     lines.append(f"\nRevoke a link with `{ctx.config.cmd_prefix}unlink <id>`.")
     if len(entries) > LINK_PAGE_SIZE:
         lines.append(f"Go to the next page with `{ctx.config.cmd_prefix}links {page + 1}`.")
-    await safe_edit(event, "\n".join(lines))
+    text = "\n".join(lines)
+    if not is_owner_chat(event, ctx):
+        text = await send_private_links(ctx, text)
+    await safe_edit(event, text)
 
 
 async def handle_unlink(event: Any, args: str, ctx: AppContext) -> None:
@@ -1171,6 +1229,12 @@ async def handle_speedtest(event: Any) -> None:
     await safe_edit(event, text)
 
 
+def format_recent_logs(ctx: AppContext, count: int) -> str:
+    count = min(50, max(1, count))
+    tail = read_log_tail(ctx.config.data_dir, lines=count)
+    return f"**Recent Logs (up to {count} lines)**\n```\n{tail}\n```"
+
+
 async def handle_logs(event: Any, args: str, ctx: AppContext) -> None:
     """Show the requested number of lines from the end of the bot log."""
     count = 20
@@ -1180,8 +1244,7 @@ async def handle_logs(event: Any, args: str, ctx: AppContext) -> None:
             await safe_edit(event, f"Use `{ctx.config.cmd_prefix}logs [count]`.")
             return
         count = int(token)
-    tail = read_log_tail(ctx.config.data_dir, lines=count)
-    await safe_edit(event, f"**Recent Logs (up to {min(50, max(1, count))} lines)**\n```\n{tail}\n```")
+    await safe_edit(event, format_recent_logs(ctx, count))
 
 
 async def handle_restart(event: Any, ctx: AppContext) -> None:
@@ -1235,7 +1298,7 @@ async def handle_history(event: Any, args: str, ctx: AppContext) -> None:
 RETRYABLE_STATUSES = {"failed", "cancelled"}
 
 
-async def handle_retry(event: Any, args: str, ctx: AppContext) -> None:
+async def handle_retry(event: Any, args: str, ctx: AppContext) -> TaskRecord | None:
     """Retry a failed or cancelled task using the source saved in the database."""
     if ctx.queue is None:
         await safe_edit(event, "The task queue is unavailable.")
@@ -1270,13 +1333,13 @@ async def handle_retry(event: Any, args: str, ctx: AppContext) -> None:
         return
 
     if kind in {"yt", "ytaudio"}:
-        await handle_yt(event, retry_cmd, ctx, audio_only=(kind == "ytaudio"))
-    elif kind == "mirror":
-        await handle_mirror(event, retry_cmd, ctx)
-    elif kind == "link":
-        await handle_link(event, retry_cmd, ctx)
-    else:
-        await safe_edit(event, f"Task type `{kind}` does not support retries.")
+        return await handle_yt(event, retry_cmd, ctx, audio_only=(kind == "ytaudio"))
+    if kind == "mirror":
+        return await handle_mirror(event, retry_cmd, ctx)
+    if kind == "link":
+        return await handle_link(event, retry_cmd, ctx)
+    await safe_edit(event, f"Task type `{kind}` does not support retries.")
+    return None
 
 
 async def dispatch_message(event: Any, ctx: AppContext) -> bool:
@@ -1290,6 +1353,12 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         return False
 
     cmd, args = parsed
+    if ctx.client is not None and ctx.magnet_menu_username:
+        from .command_menus import open_command_menu
+        from .download_menus import open_download_menu
+
+        if await open_command_menu(event, ctx, cmd, args) or await open_download_menu(event, ctx, cmd, args):
+            return True
 
     if cmd == "help":
         await handle_help(event, ctx)
@@ -1322,10 +1391,18 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         await handle_cookie(event, args, ctx)
         return True
     if cmd == "batch":
-        await handle_batch(event, args, ctx)
+        queued = await handle_batch(event, args, ctx)
+        if queued and ctx.magnet_menu_username:
+            from .command_menus import open_tasks_menu
+
+            await open_tasks_menu(event, ctx)
         return True
     if cmd == "mirror":
-        await handle_mirror(event, args, ctx)
+        task = await handle_mirror(event, args, ctx)
+        if task is not None and not args and ctx.magnet_menu_username:
+            from .command_menus import open_tasks_menu
+
+            await open_tasks_menu(event, ctx)
         return True
     if cmd == "files":
         await handle_files(event, args, ctx)
