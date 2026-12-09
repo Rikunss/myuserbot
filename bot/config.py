@@ -123,6 +123,7 @@ class Config:
     aria2_rpc_secret: str
     history_keep_days: int
     ytdlp_cookies_file: Path | None = None
+    magnet_menu_bot_token: str = ""
 
     @property
     def managed_youtube_cookies_file(self) -> Path:
@@ -241,6 +242,7 @@ class Config:
             aria2_rpc_secret=aria2_rpc_secret,
             history_keep_days=history_keep_days,
             ytdlp_cookies_file=ytdlp_cookies_file,
+            magnet_menu_bot_token=(env.get("MAGNET_MENU_BOT_TOKEN") or "").strip(),
         )
 
 

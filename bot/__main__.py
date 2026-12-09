@@ -14,6 +14,7 @@ from .auth import resolve_owner_id
 from .config import Config, ConfigError, ensure_not_root, resolve_aria2_secret, setup_logging
 from .fileserver import FileServer, LinkStore
 from .handlers import AppContext, dispatch_message
+from .magnet_menu import start_magnet_menu
 from .mirror import Aria2Client
 from .queue import TaskQueue
 
@@ -31,7 +32,7 @@ async def run_bot() -> int:
     logger = setup_logging(
         config.data_dir,
         level=config.log_level,
-        secrets_to_redact=[config.api_hash, aria2_secret],
+        secrets_to_redact=[config.api_hash, aria2_secret, config.magnet_menu_bot_token],
     )
 
     config.data_dir.mkdir(parents=True, exist_ok=True)
@@ -122,6 +123,7 @@ async def run_bot() -> int:
     client_task = asyncio.create_task(client.run_until_disconnected())
     stop_task = asyncio.create_task(stop_event.wait())
     try:
+        await start_magnet_menu(ctx)
         done, pending = await asyncio.wait(
             {client_task, stop_task},
             return_when=asyncio.FIRST_COMPLETED,
@@ -133,6 +135,8 @@ async def run_bot() -> int:
             await client.disconnect()
     finally:
         await queue.stop()
+        if ctx.magnet_menu_bot is not None:
+            await ctx.magnet_menu_bot.disconnect()
         await fileserver.stop()
         await mirror_client.close()
         if client.is_connected():

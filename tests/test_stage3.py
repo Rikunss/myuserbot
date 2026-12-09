@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -17,8 +18,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from bot.config import Config
 from bot.handlers import AppContext, dispatch_message
+from bot.magnet_menu import MagnetSelection, handle_magnet_button, send_magnet_menu
 from bot.media import prepare_upload_paths, split_file
-from bot.mirror import Aria2Client, download_via_aria2
+from bot.mirror import Aria2Client, TorrentFile, download_via_aria2
 from bot.queue import TaskQueue
 from bot.storage import check_min_free_space, delete_download, list_downloads, resolve_safe_download_path
 
@@ -338,6 +340,64 @@ class Stage3Tests(unittest.IsolatedAsyncioTestCase):
                 mirror.rpc_call.assert_not_awaited()
             finally:
                 await asyncio.wait_for(queue.stop(), timeout=5)
+
+    async def test_magnet_menu_opens_folders_and_keeps_choices_across_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config.load(environ={"API_ID": "123", "API_HASH": "hash", "MIN_FREE_GB": "0"})
+            files = [
+                TorrentFile(index, root / "archive" / "A" / f"file-{index:02}.bin", 4)
+                for index in range(1, 13)
+            ]
+            files.append(TorrentFile(13, root / "archive" / "B" / "other.bin", 4))
+            selection = MagnetSelection(files, root, asyncio.get_running_loop().create_future(), asyncio.Event())
+            ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic(),
+                             magnet_selections={"abc123": selection})
+            bot = SimpleNamespace(send_message=AsyncMock())
+            telethon = SimpleNamespace(Button=SimpleNamespace(inline=lambda label, data: (label, data)))
+
+            async def _press(button, sender_id=42):
+                event = SimpleNamespace(sender_id=sender_id, chat_id=sender_id, data=button[1].encode(),
+                                        answer=AsyncMock(), edit=AsyncMock())
+                await handle_magnet_button(event, ctx)
+                return event
+
+            def _button(rows, label):
+                return next(button for row in rows for button in row if button[0].startswith(label))
+
+            with patch.dict(sys.modules, {"telethon": telethon}):
+                await send_magnet_menu(bot, 42, "abc123", selection)
+                owner, root_text = bot.send_message.await_args.args
+                self.assertEqual(owner, 42)
+                self.assertNotIn("file-01.bin", root_text)
+                folders = bot.send_message.await_args.kwargs["buttons"]
+                self.assertEqual([row[0][0] for row in folders], ["📁 A", "📁 B"])
+
+                outsider = await _press(folders[0][0], sender_id=7)
+                outsider.answer.assert_awaited_with("Menu ini hanya untuk pemilik userbot.", alert=True)
+                outsider.edit.assert_not_awaited()
+
+                page_one = await _press(folders[0][0])
+                first_text = page_one.edit.await_args.args[0]
+                self.assertIn("Halaman 1/2", first_text)
+                self.assertIn("file-01.bin", first_text)
+                self.assertNotIn("other.bin", first_text)
+                marked = await _press(_button(page_one.edit.await_args.kwargs["buttons"], "☐ 1."))
+                page_two = await _press(_button(marked.edit.await_args.kwargs["buttons"], "➡️"))
+                self.assertIn("file-11.bin", page_two.edit.await_args.args[0])
+                self.assertIn("Dipilih 1 file", page_two.edit.await_args.args[0])
+                back = await _press(_button(page_two.edit.await_args.kwargs["buttons"], "⬅️"))
+                self.assertIn("✅ `1`", back.edit.await_args.args[0])
+                parent = await _press(_button(back.edit.await_args.kwargs["buttons"], "⬆️ Folder atas"))
+                self.assertNotIn("file-01.bin", parent.edit.await_args.args[0])
+
+                text = FakeEvent(42, ".files abc123 folder 1 2")
+                await dispatch_message(text, ctx)
+                self.assertIn("file-11.bin", text.edits[-1])
+                self.assertFalse(selection.choice.done())
+
+                await _press(_button(parent.edit.await_args.kwargs["buttons"], "Unduh pilihan (1)"))
+                self.assertEqual(selection.choice.result(), {1})
 
 
 if __name__ == "__main__":

@@ -48,12 +48,20 @@ Userbot Telegram pribadi berbasis Python `asyncio` + Telethon yang berjalan 24/7
 2. Kirim `.mirror <direct_link_file_3GB>`:
    - `aria2c` otomatis berjalan lokal (`127.0.0.1:6800`) dengan `--file-allocation=none`.
    - File terdownload ke SD card, dipecah menjadi `.part001`, `.part002` di `~/.userbot/tmp/<id>` jika > `UPLOAD_LIMIT_MB`, lalu ter-upload ke Telegram.
-3. Kirim `.mirror <magnet_link>` dan tunggu daftar file bernomor. Lihat halaman berikutnya dengan `.files <id> 2`. Pilih file dengan `.select <id> 1,3-5` atau gunakan `.select <id> all` untuk semua file. aria2 mulai mengunduh setelah pilihan diterima. Gunakan `.cancel <id>` untuk membatalkan saat menunggu pilihan. Jika `AUTO_DELETE=false`, hasil disimpan di `DOWNLOAD_DIR/mirror-<id>`.
+3. Kirim `.mirror <magnet_link>` dan tunggu daftar folder. Buka folder dengan `.files <id> folder <nomor>` dan tambahkan nomor halaman di akhir untuk melihat halaman lain. `.files <id> 2` membuka halaman kedua folder utama. Pilih file dengan `.select <id> 1,3-5` atau pilih semuanya dengan `.select <id> all`. aria2 mulai mengunduh setelah pilihan diterima. Gunakan `.cancel <id>` untuk membatalkan saat menunggu pilihan. Jika `AUTO_DELETE=false`, hasil disimpan di `DOWNLOAD_DIR/mirror-<id>`.
    - Balas pesan berisi file `.torrent` dengan `.mirror` untuk mengunduhnya. Torrent berhenti seeding setelah selesai (`--seed-time=0`).
 4. Uji penyimpanan:
    - Kirim `.ls` → daftar file di `DOWNLOAD_DIR` beserta ukuran dan sisa ruang tampil.
    - Kirim `.del <nama_file>` atau `.del all` → file terhapus (path traversal seperti `../` ditolak).
    - Set `MIN_FREE_GB` lebih besar dari sisa ruang lalu kirim `.mirror <url>` → download langsung ditolak.
+
+## Tombol navigasi magnet
+
+Tombol tampil di chat privat bot pendamping. Untuk mengaktifkannya, buat bot dengan `/newbot` di `@BotFather`, lalu isi `MAGNET_MENU_BOT_TOKEN` di `.env` dengan token yang diberikan.
+
+Mulai ulang proses dari Termux, misalnya `sv restart userbot` jika memakai `termux-services`. Buka chat bot pendamping dari akun pemilik userbot dan tekan **Start**. Setelah kamu menjalankan `.mirror <magnet_link>`, bot pendamping mengirim daftar folder.
+
+Tekan nama folder untuk membuka isinya. Pakai **⬅️** dan **➡️** untuk pindah halaman dan **⬆️ Folder atas** untuk kembali. Ketuk file untuk menandai pilihan, lalu tekan **Unduh pilihan**. Hasil tetap dikirim ke chat tempat `.mirror` dijalankan. Navigasi lewat `.files` tersedia untuk memilih folder dan halaman dari chat userbot.
 
 ## Setup Cloudflare Tunnel (untuk Direct Link di Balik CGNAT)
 ### Opsi A: Quick Tunnel (cepat, URL acak tiap restart)
