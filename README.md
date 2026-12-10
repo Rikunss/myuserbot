@@ -91,7 +91,7 @@ All inline menus use the companion bot configured in `MAGNET_MENU_BOT_TOKEN`. To
 
 Enable inline mode by sending `/setinline` to `@BotFather`, choosing the companion bot, and entering a prompt such as `Open a userbot menu`. Restart the userbot from Termux with `sv restart userbot` if you use `termux-services`.
 
-Only the userbot owner can use menu buttons. `.menu` and `.sys` remove the typed command after their inline menu posts. Send the command again if a menu expires. In chats that restrict inline messages, both commands show text.
+Only the userbot owner can use menu buttons. When an inline menu is the command response, the bot removes the typed message after it posts. Follow-up menus for a running mirror or a batch appear alongside the progress or summary. Send the command again if a menu expires. Text responses are available in chats that restrict inline messages.
 
 | Command | Buttons |
 | --- | --- |
@@ -101,6 +101,7 @@ Only the userbot owner can use menu buttons. `.menu` and `.sys` remove the typed
 | `.links [page]` or `.unlink` | Browse active links, send one privately, or confirm sharing or revocation. |
 | `.access [page]` | Browse granted users and revoke their commands. |
 | `.sys` | Refresh system status, ping, or start a speed test with progress. The private owner chat also has log-length presets and a restart confirmation. |
+| `.logs [count]` | Browse recent logs in the private owner chat. |
 | `.yt <url>` or `.ytaudio <url>` | Choose a resolution limit or audio format. An explicit resolution or `mp3` starts the download directly. |
 | `.info <url>` | Preview a video, then choose video, audio, or direct-link options. For a standalone preview, type `@your_bot info <url>` in Telegram. |
 | `.mirror <url>` | Choose a Telegram upload or a direct link. For a magnet, open folders and select the files to download. |

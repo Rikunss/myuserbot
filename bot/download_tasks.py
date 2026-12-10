@@ -144,11 +144,15 @@ async def submit_download(
     scope = delegated_task_scope(event)
 
     async def show_duplicate(active: TaskRecord) -> None:
+        notice = f"Task `{active.id}` already has this source and format."
         if menu is not None:
             await show_task(menu, task_id=active.id)
-        elif scope is None and ctx.magnet_menu_username:
-            await open_task_menu(event, ctx, active.id)
-        await safe_edit(event, f"Task `{active.id}` already has this source and format.")
+        elif (
+            scope is None and ctx.magnet_menu_username
+            and await open_task_menu(event, ctx, active.id, notice=notice)
+        ):
+            return
+        await safe_edit(event, notice)
 
     if download_format is not None and (
         active := queue.find_active_download(request.source, download_format, scope=scope)
@@ -178,8 +182,9 @@ async def submit_download(
         async def choose(click: MenuClick, choice: str) -> None:
             await click.show(MenuPage("Preparing the request..."))
             revision = click.menu.revision
+            progress = event if menu is not None else await click.origin.reply("Preparing download...")
             task = await submit_download(
-                event, ctx, request, fetch, deliver, mode=choice, menu=click, retained=retained,
+                progress, ctx, request, fetch, deliver, mode=choice, menu=click, retained=retained,
             )
             if task is not None:
                 await show_task(click, task_id=task.id)
@@ -196,10 +201,8 @@ async def submit_download(
         page = MenuPage(title, [[(reuse_label, reuse), ("Download again", download_again)]])
         if menu is not None:
             await menu.show(page)
-        elif scope is not None or not ctx.magnet_menu_username or not await open_inline_menu(event, ctx, page):
+        elif scope is not None or not await open_inline_menu(event, ctx, page):
             await safe_edit(event, f"{title}\nRepeat the command with `--reuse` or `--fresh`.")
-        else:
-            await safe_edit(event, "Choose how to use the completed copy in the reply.")
         return None
 
     if mode == "reuse" and output is None:

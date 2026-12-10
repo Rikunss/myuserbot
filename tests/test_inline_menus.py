@@ -71,7 +71,8 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             stop_event=asyncio.Event(),
         )
         self.page = {}
-        self.result = SimpleNamespace(click=AsyncMock())
+        self.inline_posts: list[Message] = []
+        self.result = SimpleNamespace(click=AsyncMock(wraps=self.post_inline_result))
         self.thumbnail = Mock(return_value=object())
         telegram = patch.dict(sys.modules, {
             "telethon": SimpleNamespace(Button=SimpleNamespace(inline=lambda label, data: (label, data.encode()))),
@@ -91,6 +92,11 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         event.answer.assert_awaited_once_with([self.result], cache_time=0, private=True)
         self.page = article.call_args.kwargs
         return [self.result]
+
+    async def post_inline_result(self, *, entity: int, reply_to: int | None) -> Message:
+        message = Message(self.page["text"], chat_id=entity, message_id=100 + len(self.inline_posts))
+        self.inline_posts.append(message)
+        return message
 
     async def send(self, message: Message) -> None:
         self.assertTrue(await dispatch_message(message, self.ctx))
@@ -123,8 +129,11 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         old_torrent = self.queue.submit("mirror", "old.torrent", run)
         self.queue.set_status(old_torrent, "cancelled")
         message = Message(".status")
+        message.delete = AsyncMock()
         await self.send(message)
-        self.result.click.assert_awaited_once_with(entity=message.chat_id, reply_to=message.id)
+        self.result.click.assert_awaited_once_with(entity=message.chat_id, reply_to=None)
+        message.delete.assert_awaited_once_with()
+        posted = self.inline_posts[-1]
 
         cancel = self.buttons()[f"Cancel {active.id}"]
         denied = await self.press(cancel, sender_id=7)
@@ -142,8 +151,8 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         retry = self.buttons()[f"Retry {failed.id}"]
         await self.press(retry)
         self.assertEqual(self.queue.list_history(1)[0]["retry_cmd"], f"{url} 720")
-        self.assertEqual(message.replies[0].chat_id, message.chat_id)
-        self.assertIn("Queued task", message.replies[0].edits[-1])
+        self.assertEqual(posted.replies[0].chat_id, message.chat_id)
+        self.assertIn("Queued task", posted.replies[0].edits[-1])
         await self.press(retry)
         self.assertEqual(len(self.queue.list_history()), 4)
 
@@ -180,7 +189,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         cancel_command.delete.assert_not_awaited()
         self.assertEqual(self.ctx.pending_progress_deletions, set())
 
-    async def test_cancelling_an_upload_from_the_tasks_menu_only_deletes_progress(self) -> None:
+    async def test_cancelling_an_upload_from_the_tasks_menu_keeps_the_inline_menu(self) -> None:
         await self.queue.start()
         source = self.ctx.config.download_dir / "upload.mp4"
         source.write_bytes(b"video")
@@ -188,6 +197,9 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         command.delete = AsyncMock()
         dashboard = Message(".status")
         dashboard.delete = AsyncMock()
+        posted = Message("Active Tasks", chat_id=dashboard.chat_id, message_id=10)
+        posted.delete = AsyncMock()
+        self.result.click.return_value = posted
         uploading = asyncio.Event()
         delay_started = asyncio.Event()
         release_delay = asyncio.Event()
@@ -211,6 +223,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             task, = self.queue.get_active_tasks()
             self.assertEqual(task.status, "upload")
             await self.send(dashboard)
+            dashboard.delete.assert_awaited_once_with()
             await self.press(f"Cancel {task.id}")
             await self.press("Cancel task")
 
@@ -227,7 +240,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
 
         command.delete.assert_awaited_once_with()
-        dashboard.delete.assert_not_awaited()
+        posted.delete.assert_not_awaited()
 
     async def test_dashboard_opens_each_section_and_falls_back_to_text(self) -> None:
         await self.send(Message(".menu"))
@@ -248,6 +261,23 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         await self.send(message)
         for command in (".status", ".ls", ".links", ".sys", ".access"):
             self.assertIn(command, message.edits[-1])
+
+    async def test_commands_that_open_menus_remove_the_typed_message(self) -> None:
+        self.ctx.mirror = object()
+        (self.ctx.config.download_dir / "report.txt").write_text("example")
+        for text in (
+            ".access", ".status", ".history 5", ".cancel", ".retry", ".ls report", ".del",
+            ".links", ".unlink", ".logs 20", ".yt https://youtu.be/video", ".ytaudio https://youtu.be/video",
+            ".mirror https://example.com/archive.zip", ".link", ".link report.txt",
+            ".link https://example.com/archive.zip",
+        ):
+            with self.subTest(command=text):
+                command = Message(text, chat_id=42)
+                command.delete = AsyncMock()
+                await self.send(command)
+                command.delete.assert_awaited_once_with()
+                self.assertEqual(command.edits, [])
+                self.assertEqual(self.result.click.await_args.kwargs, {"entity": 42, "reply_to": None})
 
     async def test_access_menu_shows_users_and_confirms_each_revocation(self) -> None:
         await self.send(Message(".grant 71 mirror yt", chat_id=42))
@@ -424,7 +454,10 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         )
         command = Message(".grab", chat_id=-123, message_id=8)
         command.get_reply_message = AsyncMock(return_value=attachment)
+        command.delete = AsyncMock()
         await self.send(command)
+        command.delete.assert_awaited_once_with()
+        menu_message = self.inline_posts[-1]
         await self.press(self.button_for("Attachment"))
         attachment.download_media.assert_not_awaited()
         await self.press("Create direct link")
@@ -435,7 +468,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.filename, "report.pdf")
         self.assertEqual(entry.file_path.read_bytes(), b"report")
         self.assertIn(entry.token, self.client.send_message.await_args.args[1])
-        self.assertNotIn(entry.token, command.edits[-1])
+        self.assertNotIn(entry.token, menu_message.replies[0].edits[-1])
 
         self.ctx.magnet_menu_username = None
         command = Message(".grab", chat_id=-123)
@@ -603,6 +636,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         url = "https://example.com/" + "video" * 70
         video = Message(f".yt {url}", chat_id=-123)
         await self.send(video)
+        menu_message = self.inline_posts[-1]
         self.assertEqual(self.queue.list_history(), [])
         choose = self.buttons()["480p"]
         await self.press(choose)
@@ -610,7 +644,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         rows = self.queue.list_history()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["retry_cmd"], f"{url} 480")
-        self.assertIn("Queued task", video.edits[-1])
+        self.assertIn("Queued task", menu_message.replies[0].edits[-1])
         self.assertIn("View tasks", self.buttons())
 
         await self.send(Message(".ytaudio https://youtu.be/example"))
@@ -626,10 +660,13 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_downloads_open_one_active_task_per_format(self) -> None:
         url = "https://youtu.be/same"
         first, second = Message(f".yt {url} 720"), Message(f".link {url} --ttl 2h")
+        second.delete = AsyncMock()
         await asyncio.gather(self.send(first), self.send(second))
         task, = self.queue.get_active_tasks()
-        self.assertIn(task.id, second.edits[-1])
+        second.delete.assert_awaited_once_with()
+        self.assertEqual(second.edits, [])
         self.assertIn(task.id, self.page["text"])
+        self.assertIn("already has this source and format", self.page["text"])
         self.assertIn("Refresh", self.buttons())
 
         await self.send(Message(f".yt {url}"))
@@ -669,13 +706,17 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             self.ctx.magnet_menu_username = "menu_bot"
 
             command = Message(f".yt {url} 720", chat_id=-123)
+            command.delete = AsyncMock()
             await self.send(command)
+            command.delete.assert_awaited_once_with()
+            menu_message = self.inline_posts[-1]
             self.assertIn("Reuse saved file", self.buttons())
             self.assertEqual(len(self.queue.list_history()), 1)
             await self.press("Reuse saved file")
             await asyncio.wait_for(self.queue._queue.join(), timeout=5)
             download.assert_awaited_once()
             self.assertEqual(upload.await_args.args[:2], (self.ctx.client, command.chat_id))
+            self.assertEqual(upload.await_args.kwargs["reply_to"], menu_message.replies[0].id)
             self.assertFalse(upload.await_args.kwargs["auto_delete"])
             self.assertEqual(self.links.resolve_request(entry.token, path.name), path)
 
@@ -724,9 +765,12 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         command = Message(".link")
         command.is_reply = True
         command.get_reply_message = AsyncMock(return_value=torrent)
+        command.delete = AsyncMock()
         result = self.ctx.config.download_dir / "sample.zip"
         result.write_bytes(b"archive")
         await self.send(command)
+        command.delete.assert_awaited_once_with()
+        menu_message = self.inline_posts[-1]
         torrent.download_media.assert_not_awaited()
         with patch("bot.handlers.download_via_aria2", return_value=result) as mirror:
             await self.press("1d")
@@ -734,10 +778,11 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mirror.await_args.kwargs["torrent_bytes"], b"torrent attachment")
         entry, = self.links.list_active(limit=5)
         self.assertIn(entry.token, self.client.send_message.await_args.args[1])
-        self.assertNotIn(entry.token, command.replies[0].edits[-1])
+        command.get_reply_message.assert_awaited_once_with()
+        self.assertNotIn(entry.token, menu_message.replies[0].edits[-1])
         self.assertIsNone(self.queue.list_history(1)[0]["retry_cmd"])
 
-    async def test_video_upload_uses_the_command_chat_and_message(self) -> None:
+    async def test_video_upload_uses_a_progress_reply_in_the_command_chat(self) -> None:
         await self.queue.start()
         path = self.ctx.config.download_dir / "sample.mp4"
         path.write_bytes(b"video")
@@ -748,22 +793,39 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             patch("bot.handlers.upload_files", return_value=1) as upload,
         ):
             await self.send(command)
+            command.delete.assert_awaited_once_with()
+            menu_message = self.inline_posts[-1]
             await self.press("720p (default)")
             await asyncio.wait_for(self.queue._queue.join(), timeout=5)
         self.assertEqual(download.await_args.kwargs["max_resolution"], 720)
         self.assertEqual(upload.await_args.args[:2], (self.ctx.client, command.chat_id))
-        self.assertEqual(upload.await_args.kwargs["reply_to"], command.id)
+        self.assertEqual(upload.await_args.kwargs["reply_to"], menu_message.replies[0].id)
         self.assertEqual(self.queue.list_history(1)[0]["status"], "completed")
         self.assertEqual(self.ctx.pending_progress_deletions, set())
-        command.delete.assert_not_awaited()
+        command.delete.assert_awaited_once_with()
 
     async def test_batch_keeps_multiline_input_and_opens_tasks(self) -> None:
         self.ctx.mirror = object()
         command = Message(".batch\nhttps://youtu.be/sample\nhttps://example.com/sample.zip")
+        command.delete = AsyncMock()
         await self.send(command)
         self.assertIn("2/2 URLs queued", command.edits[-1])
+        command.delete.assert_not_awaited()
         self.assertEqual({row["kind"] for row in self.queue.list_history()}, {"yt", "mirror"})
         self.assertEqual(sum(label.startswith("Cancel ") for label in self.buttons()), 2)
+
+    async def test_torrent_mirror_keeps_progress_when_the_tasks_menu_opens(self) -> None:
+        self.ctx.mirror = object()
+        command = Message(".mirror")
+        command.delete = AsyncMock()
+        command.get_reply_message = AsyncMock(return_value=SimpleNamespace(
+            document=object(), file=SimpleNamespace(name="test.torrent"),
+            download_media=AsyncMock(return_value=b"torrent"),
+        ))
+        await self.send(command)
+        command.delete.assert_not_awaited()
+        self.assertIn("Queued task", command.edits[-1])
+        self.assertIn("Active Tasks", self.page["text"])
 
     async def test_info_command_and_standalone_inline_preview(self) -> None:
         url = "https://youtu.be/sample"
@@ -771,8 +833,18 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             "title": "Sample video", "duration": 125, "formats": [{"height": 480}, {"height": 720}],
             "thumbnail": "https://example.com/image.jpg",
         }
-        with patch("bot.handlers.inspect_metadata", return_value=metadata):
-            await self.send(Message(f".info {url}"))
+        command = Message(f".info {url}")
+        command.delete = AsyncMock()
+        with (
+            patch("bot.handlers.inspect_metadata", return_value=metadata),
+            patch("bot.handlers.InputMediaPhotoExternal", return_value=object()) as photo,
+        ):
+            await self.send(command)
+        command.delete.assert_awaited_once_with()
+        self.assertEqual(command.edits, ["Checking media metadata..."])
+        self.assertEqual(command.replies, [])
+        photo.assert_called_once_with(metadata["thumbnail"])
+        self.assertEqual(len(self.inline_posts[-1].replies), 1)
         self.assertIn("Sample video", self.page["text"])
         await self.press("Download video")
         self.assertEqual(set(self.buttons()), {"480p", "720p (default)", "Back"})

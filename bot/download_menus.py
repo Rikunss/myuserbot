@@ -24,7 +24,7 @@ from .handlers import (
     inspect_metadata,
     owns_command_message,
 )
-from .inline_menu import MenuAction, MenuClick, MenuPage, display_name, is_owner_chat, open_inline_menu
+from .inline_menu import InlineMenu, MenuAction, MenuClick, MenuPage, display_name, is_owner_chat, open_inline_menu
 from .queue import TaskRecord
 from .ytdl import ALLOWED_RESOLUTIONS, DEFAULT_MAX_RESOLUTION, YtdlError, is_explicit_playlist_url, is_youtube_url
 
@@ -40,7 +40,7 @@ async def submit_from_menu(
 ) -> None:
     await click.show(MenuPage("Submitting the request..."))
     revision = click.menu.revision
-    progress = await download_progress_message(click.origin, click.ctx)
+    progress = await click.origin.reply("Preparing download...")
     task = await start(progress, click)
     if task is None:
         if click.menu.revision == revision:
@@ -52,12 +52,14 @@ async def submit_from_menu(
     ))
 
 
-async def _submit(click: MenuClick, *, command: str, source: str, option: str = "") -> None:
+async def _submit(
+    click: MenuClick, *, command: str, source: str, option: str = "", torrent: tuple[Any, str] | None = None,
+) -> None:
     args = " ".join(part for part in (source, option) if part)
 
     async def start(progress: Any, menu: MenuClick) -> TaskRecord | None:
         if command == "link":
-            return await handle_link(progress, args, click.ctx, reply_event=click.origin, menu=menu)
+            return await handle_link(progress, args, click.ctx, torrent=torrent, menu=menu)
         if command == "mirror":
             return await handle_mirror(progress, args, click.ctx, menu=menu)
         return await handle_yt(progress, args, click.ctx, audio_only=command == "ytaudio", menu=menu)
@@ -91,17 +93,20 @@ def _audio_page(url: str, back: MenuAction | None = None) -> MenuPage:
 
 
 def _remote_link_page(
-    origin: Any, ctx: AppContext, source: str, *, back: MenuAction | None = None, filename: str = "",
+    origin: Any, ctx: AppContext, source: str, *, back: MenuAction | None = None,
+    torrent: tuple[Any, str] | None = None,
 ) -> MenuPage:
     assert ctx.fileserver is not None
     title = "**Download and create a direct link**"
-    if filename:
-        title += f"\n`{display_name(filename)}`"
+    if torrent is not None:
+        title += f"\n`{display_name(torrent[1])}`"
     if not is_owner_chat(origin, ctx):
         title += "\nThe link will be sent to your private chat."
     return link_expiry_page(
         title,
-        lambda ttl: partial(_submit, command="link", source=source, option=f"--ttl {ttl}" if ttl else ""),
+        lambda ttl: partial(
+            _submit, command="link", source=source, option=f"--ttl {ttl}" if ttl else "", torrent=torrent,
+        ),
         default_hours=ctx.fileserver.ttl_hours,
         back=back,
     )
@@ -142,7 +147,7 @@ async def _show_media(
     await click.show(_media_page(click.ctx, url, text, heights, parent))
 
 
-async def open_media_menu(origin: Any, ctx: AppContext, url: str, text: str, heights: list[int]) -> bool:
+async def open_media_menu(origin: Any, ctx: AppContext, url: str, text: str, heights: list[int]) -> InlineMenu | None:
     return await open_inline_menu(origin, ctx, _media_page(ctx, url, text, heights))
 
 
@@ -179,9 +184,9 @@ async def open_download_menu(origin: Any, ctx: AppContext, cmd: str, args: str) 
     if cmd in {"yt", "ytaudio"} and ctx.queue is not None:
         if _is_http_url(args) and not is_explicit_playlist_url(args):
             page = _video_page(args) if cmd == "yt" else _audio_page(args)
-            return await open_inline_menu(origin, ctx, page)
+            return await open_inline_menu(origin, ctx, page) is not None
     if cmd == "mirror" and ctx.queue is not None and ctx.mirror is not None and _is_http_url(args):
-        return await open_inline_menu(origin, ctx, _mirror_page(ctx, args))
+        return await open_inline_menu(origin, ctx, _mirror_page(ctx, args)) is not None
     if cmd != "link" or ctx.fileserver is None:
         return False
     try:
@@ -193,13 +198,14 @@ async def open_download_menu(origin: Any, ctx: AppContext, cmd: str, args: str) 
     if _is_remote_source(source):
         if ctx.queue is None or any(character.isspace() for character in source):
             return False
-        return await open_inline_menu(origin, ctx, _remote_link_page(origin, ctx, source))
+        return await open_inline_menu(origin, ctx, _remote_link_page(origin, ctx, source)) is not None
     if source:
         return await open_local_link_menu(origin, ctx, source)
     if getattr(origin, "is_reply", False):
         torrent = await get_torrent_reply(origin)
         if torrent is not None and ctx.queue is not None and ctx.mirror is not None:
-            return await open_inline_menu(origin, ctx, _remote_link_page(origin, ctx, "", filename=torrent[1]))
+            page = _remote_link_page(origin, ctx, "", torrent=torrent)
+            return await open_inline_menu(origin, ctx, page) is not None
         return False
     return await open_files_menu(origin, ctx)
 

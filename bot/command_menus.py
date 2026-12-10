@@ -105,7 +105,7 @@ async def _show_help_category(click: MenuClick, *, category: str) -> None:
 
 
 async def handle_dashboard(origin: Any, ctx: AppContext) -> None:
-    if await open_inline_menu(origin, ctx, _dashboard_page(), expire_on_idle=True, replace_command=True):
+    if await open_inline_menu(origin, ctx, _dashboard_page(), expire_on_idle=True):
         return
     message = await command_feedback(origin, ctx, build_help_text(ctx.config.cmd_prefix))
     schedule_menu_expiry(ctx, message)
@@ -278,11 +278,12 @@ async def show_tasks(
 
 
 async def open_tasks_menu(
-    origin: Any, ctx: AppContext, *, history: bool = False, limit: int = 50,
+    origin: Any, ctx: AppContext, *, history: bool = False, limit: int = 50, replace_command: bool = True,
 ) -> bool:
     if ctx.queue is None:
         return False
-    return await open_inline_menu(origin, ctx, _task_page(ctx, origin, history=history, page=1, limit=limit))
+    page = _task_page(ctx, origin, history=history, page=1, limit=limit)
+    return await open_inline_menu(origin, ctx, page, replace_command=replace_command) is not None
 
 
 def _task_details(ctx: AppContext, origin: Any, task_id: str) -> MenuPage:
@@ -321,8 +322,11 @@ async def show_task(click: MenuClick, *, task_id: str) -> None:
     await click.show(_task_details(click.ctx, click.origin, task_id))
 
 
-async def open_task_menu(origin: Any, ctx: AppContext, task_id: str) -> bool:
-    return await open_inline_menu(origin, ctx, _task_details(ctx, origin, task_id))
+async def open_task_menu(origin: Any, ctx: AppContext, task_id: str, *, notice: str = "") -> bool:
+    page = _task_details(ctx, origin, task_id)
+    if notice:
+        page.text = f"{notice}\n\n{page.text}"
+    return await open_inline_menu(origin, ctx, page) is not None
 
 
 async def _confirm_cancel(click: MenuClick, *, task_id: str, page: int) -> None:
@@ -392,7 +396,7 @@ async def open_files_menu(origin: Any, ctx: AppContext, args: str = "") -> bool:
         query, sort_by, page = parse_listing_args(args)
     except ValueError:
         return False
-    return await open_inline_menu(origin, ctx, _file_page(ctx, query=query, sort_by=sort_by, page=page))
+    return await open_inline_menu(origin, ctx, _file_page(ctx, query=query, sort_by=sort_by, page=page)) is not None
 
 
 def _get_file(ctx: AppContext, name: str, *, exact: bool = True) -> Path | None:
@@ -476,7 +480,7 @@ async def open_local_link_menu(origin: Any, ctx: AppContext, name: str) -> bool:
     path = _get_file(ctx, name, exact=False)
     if path is None or ctx.fileserver is None:
         return False
-    return await open_inline_menu(origin, ctx, _local_expiry_page(path, origin, ctx, _show_files))
+    return await open_inline_menu(origin, ctx, _local_expiry_page(path, origin, ctx, _show_files)) is not None
 
 
 async def _create_local_link(click: MenuClick, *, path: Path, ttl: str | None, back: MenuAction) -> None:
@@ -656,12 +660,12 @@ async def open_command_menu(origin: Any, ctx: AppContext, cmd: str, args: str) -
             page = parse_links_page(args)
         except ValueError:
             return False
-        return await open_inline_menu(origin, ctx, _links_page(ctx, page))
+        return await open_inline_menu(origin, ctx, _links_page(ctx, page)) is not None
     if cmd == "sys":
-        return await open_inline_menu(origin, ctx, await _system_page(origin, ctx), replace_command=True)
+        return await open_inline_menu(origin, ctx, await _system_page(origin, ctx)) is not None
     if is_owner_chat(origin, ctx):
         if cmd == "logs":
             token = args.split()[0] if args else "20"
             if token.isdigit():
-                return await open_inline_menu(origin, ctx, _logs_page(ctx, int(token)))
+                return await open_inline_menu(origin, ctx, _logs_page(ctx, int(token))) is not None
     return False

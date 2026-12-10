@@ -455,11 +455,10 @@ async def _upload_with_split(
 
 
 async def deliver_upload(
-    event: Any, ctx: AppContext, task: TaskRecord, reporter: ProgressReporter, output: DownloadOutput,
-    reused: bool,
+    ctx: AppContext, task: TaskRecord, reporter: ProgressReporter, output: DownloadOutput, reused: bool,
 ) -> str:
     uploaded, size = await _upload_with_split(
-        ctx=ctx, task=task, event=event, reporter=reporter, target_path=output.path,
+        ctx=ctx, task=task, event=reporter.target, reporter=reporter, target_path=output.path,
         selected_files=output.selected_files, preserve_source=reused,
     )
     name = output.path.name
@@ -548,7 +547,7 @@ async def handle_yt(
 
     return await submit_download(
         event, ctx, DownloadRequest(kind, url, download_format, retry_cmd),
-        fetch, partial(deliver_upload, event, ctx), mode=mode, menu=menu,
+        fetch, partial(deliver_upload, ctx), mode=mode, menu=menu,
     )
 
 
@@ -566,8 +565,7 @@ async def get_torrent_reply(event: Any) -> tuple[Any, str] | None:
     return reply, (name or "reply.torrent")
 
 
-async def _extract_torrent_reply(event: Any) -> tuple[bytes, str] | None:
-    torrent = await get_torrent_reply(event)
+async def _download_torrent(torrent: tuple[Any, str] | None) -> tuple[bytes, str] | None:
     if torrent is None:
         return None
     reply, name = torrent
@@ -589,7 +587,7 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuCli
     source_label = uri
 
     if not uri:
-        torrent_data = await _extract_torrent_reply(event)
+        torrent_data = await _download_torrent(await get_torrent_reply(event))
         if torrent_data is None:
             await safe_edit(
                 event,
@@ -627,13 +625,13 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuCli
                 if not delegated and ctx.client is not None and username:
                     try:
                         await asyncio.wait_for(
-                            send_inline_menu(ctx.client, username, event, f"magnet:{task.id}"), timeout=10
+                            send_inline_menu(ctx.client, username, reporter.target, f"magnet:{task.id}"), timeout=10
                         )
                     except Exception as exc:
                         logger.warning("Could not send the magnet menu to the original chat (%s).", type(exc).__name__)
                     else:
                         message = f"Use the buttons in the reply to select files for magnet task `{task.id}`."
-                await safe_edit(event, message)
+                await safe_edit(reporter.target, message)
                 indices = await selection.choice
             finally:
                 ctx.magnet_selections.pop(task.id, None)
@@ -660,7 +658,7 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuCli
 
     return await submit_download(
         event, ctx, DownloadRequest("mirror", source_label, download_format, uri or None),
-        fetch, partial(deliver_upload, event, ctx), mode=mode, menu=menu,
+        fetch, partial(deliver_upload, ctx), mode=mode, menu=menu,
     )
 
 
@@ -899,17 +897,21 @@ async def handle_info(event: Any, args: str, ctx: AppContext) -> None:
         return
 
     text = format_media_info(metadata)
-    shown_inline = False
+    menu = None
     if not delegated and ctx.client is not None and ctx.magnet_menu_username and ctx.queue is not None:
         from .download_menus import open_media_menu
 
-        shown_inline = await open_media_menu(event, ctx, url, text, available_video_heights(metadata))
-    edited = await safe_edit(event, "Media preview in the reply." if shown_inline else text)
+        menu = await open_media_menu(event, ctx, url, text, available_video_heights(metadata))
+    if menu is not None and menu.message is not None:
+        event = menu.message
+        edited = True
+    else:
+        edited = await safe_edit(event, text)
     thumbnail = _thumbnail_url(metadata)
     if thumbnail is not None and InputMediaPhotoExternal is not None:
         try:
             # Telegram fetches the image from the metadata URL and sends it as a photo reply.
-            await event.reply("" if edited or shown_inline else text, file=InputMediaPhotoExternal(thumbnail))
+            await event.reply("" if edited else text, file=InputMediaPhotoExternal(thumbnail))
         except Exception as exc:
             logger.warning("Could not show the thumbnail in Telegram (%s).", type(exc).__name__)
 
@@ -1121,7 +1123,7 @@ async def deliver_links(
 
 
 async def handle_link(
-    event: Any, args: str, ctx: AppContext, *, reply_event: Any = None, menu: MenuClick | None = None,
+    event: Any, args: str, ctx: AppContext, *, torrent: tuple[Any, str] | None = None, menu: MenuClick | None = None,
 ) -> TaskRecord | None:
     """Create direct links for .link without uploading files to Telegram."""
     if ctx.fileserver is None:
@@ -1144,7 +1146,9 @@ async def handle_link(
     source_label = raw
 
     if not raw:
-        torrent_data = await _extract_torrent_reply(reply_event if reply_event is not None else event)
+        if torrent is None:
+            torrent = await get_torrent_reply(event)
+        torrent_data = await _download_torrent(torrent)
         if torrent_data is None:
             await safe_edit(event, usage)
             return
@@ -1209,7 +1213,7 @@ async def handle_link(
     async def deliver(
         task: TaskRecord, reporter: ProgressReporter, output: DownloadOutput, reused: bool,
     ) -> str:
-        return await deliver_links(event, ctx, output, ttl_hours, share=share)
+        return await deliver_links(reporter.target, ctx, output, ttl_hours, share=share)
 
     download_format = (f"video:{DEFAULT_MAX_RESOLUTION}" if use_youtube else "file") if remote else None
     retry_cmd = f"{raw} --ttl {ttl_arg}" if ttl_arg is not None else raw
@@ -1494,14 +1498,14 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         if queued and ctx.magnet_menu_username:
             from .command_menus import open_tasks_menu
 
-            await open_tasks_menu(event, ctx)
+            await open_tasks_menu(event, ctx, replace_command=False)
         return True
     if cmd == "mirror":
         task = await handle_mirror(event, args, ctx)
         if owner and task is not None and not args and ctx.magnet_menu_username:
             from .command_menus import open_tasks_menu
 
-            await open_tasks_menu(event, ctx)
+            await open_tasks_menu(event, ctx, replace_command=False)
         return True
     if cmd == "files":
         await handle_files(event, args, ctx)

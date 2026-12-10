@@ -223,8 +223,8 @@ async def _queue_attachment(
         task: TaskRecord, reporter: ProgressReporter, output: DownloadOutput, reused: bool,
     ) -> str:
         if link:
-            return await deliver_links(event, ctx, output, ttl_hours, share=share)
-        return await deliver_upload(event, ctx, task, reporter, output, reused)
+            return await deliver_links(reporter.target, ctx, output, ttl_hours, share=share)
+        return await deliver_upload(ctx, task, reporter, output, reused)
 
     return await submit_download(event, ctx, DownloadRequest("grab", name), fetch, deliver, menu=menu)
 

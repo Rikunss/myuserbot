@@ -117,12 +117,12 @@ def _schedule_idle_expiry(ctx: AppContext, menu_id: str, menu: InlineMenu) -> No
 
 
 async def open_inline_menu(
-    origin: Any, ctx: AppContext, page: MenuPage, *, expire_on_idle: bool = False, replace_command: bool = False,
-) -> bool:
+    origin: Any, ctx: AppContext, page: MenuPage, *, expire_on_idle: bool = False, replace_command: bool = True,
+) -> InlineMenu | None:
     """Post a menu and keep its chat context for later clicks."""
     username = ctx.magnet_menu_username
     if ctx.client is None or not username:
-        return False
+        return None
     menu_id = secrets.token_hex(8)
     menu = InlineMenu(origin, page, expire_on_idle=expire_on_idle)
     ctx.inline_menus[menu_id] = menu
@@ -139,7 +139,7 @@ async def open_inline_menu(
         ctx.inline_menus.pop(menu_id, None)
         _cancel_expiry(menu)
         logger.warning("Could not send an inline menu (%s).", type(exc).__name__)
-        return False
+        return None
     if replace_command and menu.message is not None:
         # Future actions can reply to the menu after the command has been deleted.
         menu.origin = menu.message
@@ -153,7 +153,7 @@ async def open_inline_menu(
         ctx.inline_menus.pop(next(iter(ctx.inline_menus)))
     if not menu.lock.locked():
         _schedule_idle_expiry(ctx, menu_id, menu)
-    return True
+    return menu
 
 
 async def handle_menu_query(event: Any, ctx: AppContext, menu_id: str) -> None:
