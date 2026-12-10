@@ -1,22 +1,48 @@
 # Telegram Mirror Userbot
 
-Download media, mirror files and torrents, and share expiring links from Telegram using Termux on Android.
+Download media, mirror files and torrents, and share expiring links from Telegram on Termux for Android, Linux, or Windows.
 
 ## Quick start
 
-1. Put the repository in Termux's internal storage, such as `~/userbot`, and run the installer.
+### Termux on Android
 
-   ```bash
-   cd ~/userbot
-   bash scripts/install_termux.sh
-   ```
+Put the repository in Termux's internal storage, such as `~/userbot`, and run the installer.
 
-2. Edit the generated `.env`. Set `API_ID`, `API_HASH`, and a writable `DOWNLOAD_DIR`. Leave `OWNER_ID` blank to use the signed-in account. [Telegram API credentials](https://my.telegram.org) · [Example settings](.env.example)
-3. Start the bot and sign in when prompted. Send `.menu` in Saved Messages for the command reference.
+```bash
+cd ~/userbot
+bash scripts/install_termux.sh
+```
 
-   ```bash
-   .venv/bin/python -m bot
-   ```
+### Linux (Ubuntu or Debian)
+
+From the project folder, run these commands as a regular user with `sudo` for installing system packages.
+
+```bash
+sudo apt update
+sudo apt install -y python3 python3-venv aria2 ffmpeg
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+### Windows (PowerShell)
+
+Install Python 3.12 with the Python launcher, aria2, and FFmpeg. Make sure `aria2c.exe`, `ffmpeg.exe`, and `ffprobe.exe` are on `PATH`. Run these commands from the project folder.
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### Configure and start
+
+If `.env` does not exist, copy `.env.example` to `.env`. Set `API_ID`, `API_HASH`, and a writable `DOWNLOAD_DIR`. On Linux and Windows, `DOWNLOAD_DIR=./downloads` saves files inside the project folder. Leave `OWNER_ID` blank to use the signed-in account. [Telegram API credentials](https://my.telegram.org) · [Example settings](.env.example)
+
+| Platform | Start command |
+| --- | --- |
+| Termux or Linux | `.venv/bin/python -m bot` |
+| Windows | `.\.venv\Scripts\python.exe -m bot` |
+
+Run the start command from the project folder and sign in when prompted. Send `.ping` in Saved Messages to check the bot or `.menu` for the command reference.
 
 ## Common commands
 
@@ -56,13 +82,15 @@ When an inline menu is the command response, the bot removes the typed message a
 
 ### Public direct links
 
-Run a Cloudflare Quick Tunnel in a second Termux session. Match the port to `HTTP_PORT`.
+With `cloudflared` installed, start a Cloudflare Quick Tunnel in a second terminal. Match the port to `HTTP_PORT`.
 
 ```bash
 cloudflared tunnel --url http://127.0.0.1:8080
 ```
 
 Set `PUBLIC_BASE_URL` in `.env` to the printed HTTPS URL and restart the userbot. A quick tunnel gets a new URL each time it starts.
+
+On a VPS, a reverse proxy can also route to `127.0.0.1` on `HTTP_PORT`. Set `PUBLIC_BASE_URL` to the proxy's HTTPS URL.
 
 <details>
 <summary>Use a fixed hostname with a named tunnel</summary>
@@ -73,11 +101,11 @@ cloudflared tunnel create userbot-dl
 cloudflared tunnel route dns userbot-dl dl.example.com
 ```
 
-Save `~/.cloudflared/config.yml` with your tunnel UUID and hostname.
+Save `~/.cloudflared/config.yml` with your tunnel UUID, hostname, and the full path to the tunnel's credentials file.
 
 ```yaml
 tunnel: <TUNNEL_UUID>
-credentials-file: /data/data/com.termux/files/home/.cloudflared/<TUNNEL_UUID>.json
+credentials-file: <PATH_TO_TUNNEL_UUID.json>
 ingress:
   - hostname: dl.example.com
     service: http://127.0.0.1:8080
@@ -88,7 +116,7 @@ Run `cloudflared tunnel run userbot-dl`, set `PUBLIC_BASE_URL=https://dl.example
 
 </details>
 
-### Start on boot
+### Start on boot with Termux:Boot
 
 After signing in once, install and open **Termux:Boot**. Set Android battery usage to **Unrestricted** for Termux and Termux:Boot.
 
@@ -107,3 +135,5 @@ From Saved Messages on the userbot account, send `.cookie NAME=value` or reply w
 ```bash
 .venv/bin/python -m unittest discover -s tests
 ```
+
+On Windows, run `.\.venv\Scripts\python.exe -m unittest discover -s tests`.
