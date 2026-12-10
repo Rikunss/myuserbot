@@ -31,6 +31,7 @@ from .download_tasks import (
 from .fileserver import FileServer, LinkEntry, is_path_within_dir
 from .inline_bot import send_inline_menu
 from .inline_menu import InlineMenu, MenuClick, display_name, is_owner_chat
+from .link_sources import LinkSource, LinkSourceError, is_html_page, resolve_http_source
 from .magnet_menu import MagnetSelection, format_magnet_page, get_magnet_page
 from .media import prepare_upload_paths
 from .mirror import Aria2Client, TorrentFile, download_via_aria2
@@ -1173,41 +1174,68 @@ async def handle_link(
         await safe_edit(event, "The task queue is unavailable.")
         return
     use_youtube = torrent_bytes is None and is_youtube_url(raw)
+    check_download_page = not use_youtube and _is_http_url(raw)
+
+    async def can_reuse(output: DownloadOutput) -> bool:
+        try:
+            if not is_html_page(output.path):
+                return True
+            source = await resolve_http_source(raw)
+            return source.url == raw and source.attachment
+        except (OSError, LinkSourceError):
+            return False
 
     async def fetch(task: TaskRecord, reporter: ProgressReporter, fresh: bool) -> DownloadOutput:
         assert task.temp_dir is not None
 
-        if use_youtube:
-            out_path = await download_media(
-                raw,
-                download_dir=ctx.config.download_dir,
-                temp_dir=task.temp_dir,
-                cookies_file=ctx.config.active_ytdlp_cookies_file,
-                audio_only=False,
-                max_resolution=DEFAULT_MAX_RESOLUTION,
-                filename_tag=task.id,
-                reporter=reporter,
-                cancel_event=task.cancel_event,
-                register_cancel_hook=task.cancel_hooks.append,
-            )
+        source = LinkSource(raw, media=use_youtube)
+        if check_download_page:
+            await reporter.update(ProgressSnapshot(stage="checking download URL", filename="Link"))
+            source = await resolve_http_source(raw)
+
+        use_task_folder = not use_youtube and (fresh or source.media or source.url != raw)
+        download_dir = (
+            create_task_download_dir(ctx, task, "download") if use_task_folder else ctx.config.download_dir
+        )
+        if source.media:
+            try:
+                out_path = await download_media(
+                    source.url,
+                    download_dir=download_dir,
+                    temp_dir=task.temp_dir,
+                    cookies_file=ctx.config.active_ytdlp_cookies_file if use_youtube else None,
+                    audio_only=False,
+                    max_resolution=DEFAULT_MAX_RESOLUTION,
+                    filename_tag=task.id,
+                    reporter=reporter,
+                    cancel_event=task.cancel_event,
+                    register_cancel_hook=task.cancel_hooks.append,
+                    referer=source.referer,
+                )
+            except (OSError, YtdlError) as exc:
+                if use_youtube:
+                    raise
+                raise LinkSourceError("Could not download media from this page. Try a direct file URL.") from exc
         else:
             if ctx.mirror is None:
                 raise RuntimeError("The aria2 mirror service is unavailable.")
-            download_dir = create_task_download_dir(ctx, task, "download") if fresh else ctx.config.download_dir
             out_path = await download_via_aria2(
                 ctx.mirror,
-                uri=raw or None,
+                uri=source.url or None,
                 torrent_bytes=torrent_bytes,
                 download_dir=download_dir,
                 reporter=reporter,
                 cancel_event=task.cancel_event,
                 register_cancel_hook=task.cancel_hooks.append,
                 track_path=lambda p: ctx.queue.track_partial_path(task, p),
+                referer=source.referer,
             )
-            if fresh and not out_path.resolve(strict=True).is_relative_to(download_dir):
-                raise ValueError("The new download is outside its task folder.")
+        if use_task_folder and not out_path.resolve(strict=True).is_relative_to(download_dir):
+            raise ValueError("The new download is outside its task folder.")
 
         ctx.queue.track_partial_path(task, out_path)
+        if check_download_page and not source.attachment and is_html_page(out_path):
+            raise LinkSourceError("The download server returned a web page. Try a direct file URL.")
         return DownloadOutput(out_path)
 
     async def deliver(
@@ -1218,7 +1246,10 @@ async def handle_link(
     download_format = (f"video:{DEFAULT_MAX_RESOLUTION}" if use_youtube else "file") if remote else None
     retry_cmd = f"{raw} --ttl {ttl_arg}" if ttl_arg is not None else raw
     return await submit_download(
-        event, ctx, DownloadRequest("link", source_label, download_format, retry_cmd if remote else None),
+        event, ctx, DownloadRequest(
+            "link", source_label, download_format, retry_cmd if remote else None,
+            can_reuse=can_reuse if check_download_page else None,
+        ),
         fetch, deliver, mode=mode, menu=menu,
     )
 

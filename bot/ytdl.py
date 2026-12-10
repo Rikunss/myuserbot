@@ -122,11 +122,14 @@ async def _inspect_metadata(
     timeout: float,
     cookie_args: list[str],
     register_cancel_hook: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
+    *,
+    referer: str | None = None,
 ) -> dict:
     base = build_ytdlp_base_cmd()
     cmd = [
         *base,
         *cookie_args,
+        *(["--referer", referer] if referer else []),
         "--flat-playlist",
         "--dump-single-json",
         "--simulate",
@@ -241,6 +244,7 @@ async def download_media(
     reporter: ProgressReporter | None = None,
     cancel_event: asyncio.Event | None = None,
     register_cancel_hook: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
+    referer: str | None = None,
 ) -> Path:
     """Download video or audio with yt-dlp, with progress reporting and cancellation."""
     if is_explicit_playlist_url(url):
@@ -284,14 +288,14 @@ async def download_media(
         )
 
     with _youtube_cookie_args(url, cookies_file, temp_root=temp_dir) as cookie_args:
-        meta = await _inspect_metadata(url, 30.0, cookie_args, register_cancel_hook)
+        meta = await _inspect_metadata(url, 30.0, cookie_args, register_cancel_hook, referer=referer)
         title_hint = str(meta.get("title") or "media")
 
         download_dir.mkdir(parents=True, exist_ok=True)
         temp_dir.mkdir(parents=True, exist_ok=True)
 
         proc = await asyncio.create_subprocess_exec(
-            *build_ytdlp_base_cmd(), *cookie_args, *options, "--", url,
+            *build_ytdlp_base_cmd(), *cookie_args, *(["--referer", referer] if referer else []), *options, "--", url,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )

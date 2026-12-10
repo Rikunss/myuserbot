@@ -151,7 +151,9 @@ class Aria2Client:
         logger.error("Could not start the aria2c daemon.")
         return False
 
-    async def add_uri(self, uri: str, download_dir: Path, *, pause_metadata: bool = False) -> str:
+    async def add_uri(
+        self, uri: str, download_dir: Path, *, pause_metadata: bool = False, referer: str | None = None,
+    ) -> str:
         """Add a direct link or magnet link to aria2."""
         options = {
             "dir": str(download_dir),
@@ -160,6 +162,8 @@ class Aria2Client:
         }
         if pause_metadata:
             options["pause-metadata"] = "true"
+        if referer is not None:
+            options["referer"] = referer
         gid = await self.rpc_call("aria2.addUri", [[uri], options])
         return str(gid)
 
@@ -288,6 +292,7 @@ async def download_via_aria2(
     register_cancel_hook: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
     track_path: Callable[[Path], None] | None = None,
     choose_files: Callable[[list[TorrentFile]], Awaitable[set[int]]] | None = None,
+    referer: str | None = None,
     poll_interval: float = 1.5,
 ) -> Path:
     """Run a mirror download through aria2 RPC until it completes or is cancelled."""
@@ -299,6 +304,8 @@ async def download_via_aria2(
         gid = await client.add_torrent(torrent_bytes, download_dir)
     elif uri and choose_files is not None:
         gid = await client.add_uri(uri, download_dir, pause_metadata=True)
+    elif uri and referer is not None:
+        gid = await client.add_uri(uri, download_dir, referer=referer)
     elif uri:
         gid = await client.add_uri(uri, download_dir)
     else:

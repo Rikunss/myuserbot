@@ -55,7 +55,7 @@ Run the start command from the project folder and sign in when prompted. Send `.
 | `.batch` | Queue up to 10 URLs. Put each URL on a new line in the same message. |
 | `.status`, `.cancel <id>`, `.history`, `.retry <id>` | View, cancel, or retry tasks. |
 | `.ls [keyword]`, `.del <filename>` | Browse or delete local downloads. |
-| `.link <url or filename> [--ttl 2h] [--share]` | Create an expiring direct link. |
+| `.link <url or filename> [--ttl 2h] [--share]` | Create an expiring link from a file URL, download page, or local file. |
 | `.links`, `.unlink <id>` | List or revoke direct links. |
 | `.sys`, `.ping`, `.speedtest`, `.logs`, `.restart` | Check or manage the userbot. |
 | `.profile` | Show the signed-in account's profile or the profile of a replied-to sender. |
@@ -63,6 +63,8 @@ Run the start command from the project folder and sign in when prompted. Send `.
 For magnets with text controls, use `.files <id> [folder <number>] [page]` to browse and `.select <id> 1,3-5` or `.select <id> all` to start downloading.
 
 To delete several downloads, open `.menu` → **Files** → **Select multiple**. Mark files or folders across pages, then choose **Delete selected** and confirm.
+
+For an HTTP download page, `.link` checks public file links and embedded media, then tries yt-dlp if the page offers no usable file link. It prefers marked download links when several files are available. For a page that requires browser interaction, supply a direct file URL or link to a file already in `DOWNLOAD_DIR`.
 
 Direct links from shared chats go to the owner's private chat. Use `--share` or **Share here** in `.links` to post a link in the current chat. Set `AUTO_DELETE=false` to keep uploaded files on disk. Append `--reuse` or `--fresh` to a download command when a saved copy is available.
 

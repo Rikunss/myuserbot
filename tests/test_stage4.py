@@ -17,6 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from bot.config import Config
 from bot.fileserver import FileServer, LinkStore, is_path_within_dir, parse_range_header
 from bot.handlers import AppContext, dispatch_message
+from bot.link_sources import LinkSource
 from bot.queue import TaskQueue
 
 
@@ -179,7 +180,10 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
                 evt2 = FakeEvent(sender_id=42, raw_text=".link https://example.com/remote.iso --ttl 2h", chat_id=42)
                 aria2_download = AsyncMock(return_value=downloaded)
                 before = time.time()
-                with patch("bot.handlers.download_via_aria2", aria2_download):
+                with (
+                    patch("bot.handlers.resolve_http_source", side_effect=LinkSource),
+                    patch("bot.handlers.download_via_aria2", aria2_download),
+                ):
                     await dispatch_message(evt2, ctx)
                     await asyncio.sleep(0.1)
                 after = time.time()

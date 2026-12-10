@@ -20,6 +20,7 @@ from bot.download_menus import handle_info_query
 from bot.fileserver import FileServer, LinkStore
 from bot.handlers import AppContext, dispatch_message
 from bot.inline_menu import handle_menu_button, handle_menu_query
+from bot.link_sources import LinkSource
 from bot.queue import TaskQueue
 from bot.speedtest import SpeedtestResult
 from bot.storage import delete_download
@@ -810,6 +811,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             return path
 
         with (
+            patch("bot.handlers.resolve_http_source", side_effect=LinkSource),
             patch("bot.handlers.download_via_aria2", side_effect=fetch),
             patch("bot.handlers.upload_files", return_value=1),
         ):

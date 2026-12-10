@@ -27,6 +27,7 @@ class DownloadRequest:
     source: str
     download_format: str | None = None
     retry_cmd: str | None = None
+    can_reuse: Callable[[DownloadOutput], Awaitable[bool]] | None = None
 
 
 @dataclass
@@ -167,8 +168,9 @@ async def submit_download(
             else queue.completed_downloads(request.source, download_format, scope=scope)
         )
         for candidate in candidates:
-            output = _resolve(candidate, ctx.config.download_dir)
-            if output is not None:
+            saved_output = _resolve(candidate, ctx.config.download_dir)
+            if saved_output is not None and (request.can_reuse is None or await request.can_reuse(saved_output)):
+                output = saved_output
                 retained = candidate
                 break
     if output is not None and mode == "ask":
