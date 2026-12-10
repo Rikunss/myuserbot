@@ -46,7 +46,7 @@ A personal Telegram userbot built with Python `asyncio` and Telethon. It runs ar
 
 From the owner's Telegram account, send `.grant 123456789 mirror yt` to give that user two commands. You can also reply to the user's message with `.grant mirror yt`.
 
-Send `.access` to see each user's Telegram display name, username when available, ID, and granted commands. Tap a user to revoke one command or all access, then confirm. Use **Next** or send `.access 2` to open the next page. If Telegram can't resolve a name, you can still select the user by ID.
+Send `.access` or choose **Access** in `.menu` to see each user's Telegram display name, username when available, ID, and granted commands. Tap a user to revoke one command or all access, then confirm. Use **Next** or send `.access 2` to open the next page. If Telegram can't resolve a name, you can still select the user by ID.
 
 - Grantable commands are `.mirror`, `.yt`, `.ytaudio`, `.info`, and `.ping`.
 - In a chat without inline menus, `.access` shows the roster as text. Send `.revoke 123456789 yt` to remove one command or `.revoke 123456789` to clear that user's grants. In a reply to the user, the ID is optional.
@@ -91,11 +91,11 @@ All inline menus use the companion bot configured in `MAGNET_MENU_BOT_TOKEN`. To
 
 Enable inline mode by sending `/setinline` to `@BotFather`, choosing the companion bot, and entering a prompt such as `Open a userbot menu`. Restart the userbot from Termux with `sv restart userbot` if you use `termux-services`.
 
-The menus appear as replies, and only the userbot owner can use their buttons. Send the command again if a menu expires. Text commands are available in chats that restrict inline messages.
+Only the userbot owner can use menu buttons. `.menu` and `.sys` remove the typed command after their inline menu posts. Send the command again if a menu expires. In chats that restrict inline messages, both commands show text.
 
 | Command | Buttons |
 | --- | --- |
-| `.menu` | Open Tasks, Files, Links, System, and the Help command reference. |
+| `.menu` | Open Tasks, Files, Links, System, Access, and the Help command reference. |
 | `.status` or `.history [count]` | Page through active or recent tasks. Confirm cancellation or retry an eligible task with a saved source. Bare `.cancel` and `.retry` also open these menus. |
 | `.ls [keyword]` or `.del` | Browse files, sort by name, size, or date, and select an item to create a link or confirm deletion. Type a keyword after `.ls` to filter names. |
 | `.links [page]` or `.unlink` | Browse active links, send one privately, or confirm sharing or revocation. |

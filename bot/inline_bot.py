@@ -15,14 +15,25 @@ if TYPE_CHECKING:
 logger = logging.getLogger("userbot.inline_bot")
 
 
-async def send_inline_menu(client: Any, username: str, command: Any, query: str) -> Any:
+async def send_inline_menu(
+    client: Any, username: str, command: Any, query: str, *, reply_to_command: bool = True,
+) -> Any:
     chat = await command.get_input_chat()
     if chat is None:
         raise ValueError("The chat where the command was sent could not be found.")
     results = await client.inline_query(username, query, entity=chat)
     if not results:
         raise ValueError("The companion bot returned no inline results.")
-    return await results[0].click(entity=chat, reply_to=command.id)
+
+    reply_to = command.id
+    if not reply_to_command:
+        # Keep the menu in the command's topic or reply thread.
+        reply = getattr(command, "reply_to", None)
+        reply_to = getattr(reply, "reply_to_top_id", None)
+        reply_peer = getattr(reply, "reply_to_peer_id", None)
+        if reply_to is None and reply_peer in (None, getattr(command, "peer_id", None)):
+            reply_to = getattr(reply, "reply_to_msg_id", None)
+    return await results[0].click(entity=chat, reply_to=reply_to)
 
 
 async def start_inline_bot(ctx: AppContext) -> None:

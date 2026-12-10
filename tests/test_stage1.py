@@ -174,6 +174,13 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
         event = FakeEvent(sender_id=42, raw_text="!menu")
         event.id = 5
         event.get_input_chat = AsyncMock(return_value=chat)
+        event.delete = AsyncMock()
+
+        async def post_menu(**_kwargs):
+            event.delete.assert_not_awaited()
+            return SimpleNamespace()
+
+        result.click.side_effect = post_menu
 
         self.assertTrue(await dispatch_message(event, ctx))
         client.inline_query.assert_awaited_once()
@@ -181,15 +188,21 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(username, "menu_bot")
         self.assertRegex(query, r"^menu:[0-9a-f]{16}$")
         self.assertEqual(client.inline_query.await_args.kwargs, {"entity": chat})
-        result.click.assert_awaited_once_with(entity=chat, reply_to=event.id)
+        result.click.assert_awaited_once_with(entity=chat, reply_to=None)
+        event.delete.assert_awaited_once_with()
         self.assertEqual(event.edits, [])
 
+        fallback = FakeEvent(sender_id=42, raw_text="!menu")
+        fallback.id = 6
+        fallback.get_input_chat = event.get_input_chat
+        fallback.delete = AsyncMock()
         result.click.side_effect = RuntimeError("Inline messages are restricted")
         with self.assertLogs("userbot.inline_menu", level="WARNING"):
-            self.assertTrue(await dispatch_message(event, ctx))
-        self.assertEqual(len(event.edits), 1)
+            self.assertTrue(await dispatch_message(fallback, ctx))
+        fallback.delete.assert_not_awaited()
+        self.assertEqual(len(fallback.edits), 1)
         for command in ("!sys", "!yt", "!mirror", "!history", "!link"):
-            self.assertIn(command, event.edits[0])
+            self.assertIn(command, fallback.edits[0])
 
     async def test_companion_bot_routes_dashboard_help_and_checks_owner(self) -> None:
         cfg = Config.load(environ={
@@ -266,7 +279,7 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
                 "Direct Links": "`!unlink <id>`",
                 "Command Access": "`!grant <user_id> <commands>`",
             }
-            self.assertEqual(list(buttons), ["Tasks", "Files", "Links", "System", "Help"])
+            self.assertEqual(list(buttons), ["Tasks", "Files", "Links", "System", "Access", "Help"])
             denied = await press(buttons["Help"], sender_id=7)
             denied.answer.assert_awaited_once_with("Only the userbot owner can use this menu.", alert=True)
             denied.edit.assert_not_awaited()

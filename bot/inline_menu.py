@@ -117,9 +117,9 @@ def _schedule_idle_expiry(ctx: AppContext, menu_id: str, menu: InlineMenu) -> No
 
 
 async def open_inline_menu(
-    origin: Any, ctx: AppContext, page: MenuPage, *, expire_on_idle: bool = False,
+    origin: Any, ctx: AppContext, page: MenuPage, *, expire_on_idle: bool = False, replace_command: bool = False,
 ) -> bool:
-    """Post a reply to the original command and keep its chat context for later clicks."""
+    """Post a menu and keep its chat context for later clicks."""
     username = ctx.magnet_menu_username
     if ctx.client is None or not username:
         return False
@@ -128,7 +128,8 @@ async def open_inline_menu(
     ctx.inline_menus[menu_id] = menu
     try:
         menu.message = await asyncio.wait_for(
-            send_inline_menu(ctx.client, username, origin, f"menu:{menu_id}"), timeout=10,
+            send_inline_menu(ctx.client, username, origin, f"menu:{menu_id}", reply_to_command=not replace_command),
+            timeout=10,
         )
     except asyncio.CancelledError:
         ctx.inline_menus.pop(menu_id, None)
@@ -139,6 +140,15 @@ async def open_inline_menu(
         _cancel_expiry(menu)
         logger.warning("Could not send an inline menu (%s).", type(exc).__name__)
         return False
+    if replace_command and menu.message is not None:
+        # Future actions can reply to the menu after the command has been deleted.
+        menu.origin = menu.message
+        delete = getattr(origin, "delete", None)
+        if callable(delete):
+            try:
+                await delete()
+            except Exception as exc:
+                logger.warning("Could not delete the command after opening the inline menu (%s).", type(exc).__name__)
     if len(ctx.inline_menus) > MAX_OPEN_MENUS:
         ctx.inline_menus.pop(next(iter(ctx.inline_menus)))
     if not menu.lock.locked():

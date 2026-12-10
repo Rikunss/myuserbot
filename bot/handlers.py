@@ -367,7 +367,7 @@ async def format_system_status(ctx: AppContext) -> str:
 
 
 async def handle_sys(event: Any, ctx: AppContext) -> None:
-    await safe_edit(event, await format_system_status(ctx))
+    await command_feedback(event, ctx, await format_system_status(ctx))
 
 
 def _make_reporter(task: TaskRecord, event: Any) -> ProgressReporter:

@@ -81,7 +81,7 @@ def _dashboard_page() -> MenuPage:
     return MenuPage("**Userbot menu**", [
         [("Tasks", show_tasks), ("Files", _show_files)],
         [("Links", _show_links), ("System", _show_system)],
-        [("Help", _show_help)],
+        [("Access", _show_access), ("Help", _show_help)],
     ])
 
 
@@ -105,7 +105,7 @@ async def _show_help_category(click: MenuClick, *, category: str) -> None:
 
 
 async def handle_dashboard(origin: Any, ctx: AppContext) -> None:
-    if await open_inline_menu(origin, ctx, _dashboard_page(), expire_on_idle=True):
+    if await open_inline_menu(origin, ctx, _dashboard_page(), expire_on_idle=True, replace_command=True):
         return
     message = await command_feedback(origin, ctx, build_help_text(ctx.config.cmd_prefix))
     schedule_menu_expiry(ctx, message)
@@ -157,6 +157,7 @@ async def _access_page(ctx: AppContext, page: int, *, notice: str = "", strict: 
             _show_access_user, user_id=user_id, name=name, page=current_page,
         ))])
     rows.append(_navigation(current_page, current_page < pages, lambda number: partial(_show_access, page=number)))
+    rows.append([("Menu", show_dashboard)])
     return MenuPage("\n\n".join(lines), rows)
 
 
@@ -179,7 +180,7 @@ async def handle_access_menu(origin: Any, ctx: AppContext, args: str) -> None:
     await command_feedback(origin, ctx, text)
 
 
-async def _show_access(click: MenuClick, *, page: int, notice: str = "") -> None:
+async def _show_access(click: MenuClick, *, page: int = 1, notice: str = "") -> None:
     await click.show(await _access_page(click.ctx, page, notice=notice))
 
 
@@ -657,7 +658,7 @@ async def open_command_menu(origin: Any, ctx: AppContext, cmd: str, args: str) -
             return False
         return await open_inline_menu(origin, ctx, _links_page(ctx, page))
     if cmd == "sys":
-        return await open_inline_menu(origin, ctx, await _system_page(origin, ctx))
+        return await open_inline_menu(origin, ctx, await _system_page(origin, ctx), replace_command=True)
     if is_owner_chat(origin, ctx):
         if cmd == "logs":
             token = args.split()[0] if args else "20"

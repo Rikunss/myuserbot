@@ -236,6 +236,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         for button, title in (
             ("Tasks", "Active Tasks"), ("Files", "Download Folder"),
             ("Links", "Active Direct Links"), ("System", "System Status"),
+            ("Access", "Command Access"),
         ):
             await self.press(button)
             self.assertIn(title, self.page["text"])
@@ -245,7 +246,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.magnet_menu_username = None
         message = Message(".menu")
         await self.send(message)
-        for command in (".status", ".ls", ".links", ".sys"):
+        for command in (".status", ".ls", ".links", ".sys", ".access"):
             self.assertIn(command, message.edits[-1])
 
     async def test_access_menu_shows_users_and_confirms_each_revocation(self) -> None:
@@ -306,9 +307,10 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Next", self.buttons())
 
     async def test_dashboard_expires_after_idle_and_restarts_timer_after_action(self) -> None:
-        posted = SimpleNamespace(delete=AsyncMock())
         command = Message(".menu")
         command.delete = AsyncMock()
+        posted = Message("Userbot menu", chat_id=command.chat_id, message_id=2)
+        posted.delete = AsyncMock()
         self.result.click.return_value = posted
         waits: asyncio.Queue[tuple[float, asyncio.Event]] = asyncio.Queue()
         action_started = asyncio.Event()
@@ -332,6 +334,8 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             patch("bot.command_menus.format_system_status", side_effect=show_system),
         ):
             await self.send(command)
+            command.delete.assert_awaited_once_with()
+            posted.delete.assert_not_awaited()
             delay, first_deadline = await asyncio.wait_for(waits.get(), timeout=5)
             self.assertEqual(delay, 30)
             menu, = self.ctx.inline_menus.values()
@@ -364,7 +368,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.ctx.pending_menu_expirations, set())
         posted.delete.assert_awaited_once_with()
-        command.delete.assert_not_awaited()
+        command.delete.assert_awaited_once_with()
 
     async def test_dashboard_text_fallback_expires_the_bot_reply(self) -> None:
         self.ctx.magnet_menu_username = None
@@ -503,12 +507,20 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(url, self.page["text"])
         await self.press("Send link privately")
         self.assertIn(url, self.client.send_message.await_args.args[1])
-        await self.press("Back to links")
+
+        dashboard = Message(".menu", message_id=10)
+        dashboard.delete = AsyncMock()
+        posted = Message("Userbot menu", chat_id=dashboard.chat_id, message_id=11)
+        self.result.click.return_value = posted
+        await self.send(dashboard)
+        dashboard.delete.assert_awaited_once_with()
+        await self.press("Links")
         await self.press(self.button_for("report.txt"))
         await self.press("Share here")
-        self.assertEqual(command.replies, [])
+        self.assertEqual(posted.replies, [])
         await self.press("Share link")
-        self.assertIn(url, command.replies[0].raw_text)
+        self.assertEqual(dashboard.replies, [])
+        self.assertIn(url, posted.replies[0].raw_text)
         await self.press(self.button_for("report.txt"))
         await self.press("Revoke")
         self.assertTrue(self.links.list_active(limit=10))
@@ -547,7 +559,13 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Testing the download", self.page["text"])
             return SpeedtestResult(12.0, 20.0, 4.0, 10_000_000, 2_000_000)
 
-        await self.send(Message(".sys"))
+        command = Message(".sys")
+        command.reply_to = SimpleNamespace(reply_to_top_id=20, reply_to_msg_id=21)
+        command.delete = AsyncMock()
+        self.result.click.return_value = Message("System Status", chat_id=command.chat_id, message_id=22)
+        await self.send(command)
+        self.result.click.assert_awaited_once_with(entity=command.chat_id, reply_to=20)
+        command.delete.assert_awaited_once_with()
         self.assertIn("Refresh", self.buttons())
         self.assertNotIn("Logs", self.buttons())
         self.assertNotIn("Restart", self.buttons())
@@ -556,6 +574,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         measure.assert_awaited_once()
         self.assertIn("20.00 Mbps", self.page["text"])
 
+        self.result.click.return_value = Message("System Status", chat_id=42, message_id=2)
         await self.send(Message(".sys", chat_id=42))
         await self.press("Logs")
         await self.press("50 lines")
@@ -566,6 +585,19 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         await self.press("Restart userbot")
         self.assertTrue(self.ctx.restart_requested)
         self.assertTrue(self.ctx.stop_event.is_set())
+
+    async def test_system_menu_stays_open_if_command_deletion_fails(self) -> None:
+        command = Message(".sys")
+        command.delete = AsyncMock(side_effect=RuntimeError("Message can't be deleted"))
+        self.result.click.return_value = Message("System Status", chat_id=command.chat_id, message_id=2)
+
+        with self.assertLogs("userbot.inline_menu", level="WARNING"):
+            await self.send(command)
+        command.delete.assert_awaited_once_with()
+        self.assertEqual(command.edits, [])
+        self.assertIn("System Status", self.page["text"])
+        await self.press("Refresh")
+        self.assertIn("System Status", self.page["text"])
 
     async def test_download_options_enqueue_only_after_click(self) -> None:
         url = "https://example.com/" + "video" * 70
