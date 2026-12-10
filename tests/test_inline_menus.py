@@ -22,6 +22,7 @@ from bot.handlers import AppContext, dispatch_message
 from bot.inline_menu import handle_menu_button, handle_menu_query
 from bot.queue import TaskQueue
 from bot.speedtest import SpeedtestResult
+from bot.storage import delete_download
 
 
 class Message:
@@ -516,6 +517,75 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         await self.press("Delete permanently")
         self.assertFalse((folder / "all").exists())
         self.assertTrue((folder / "another.zip").is_file())
+
+    async def test_files_menu_deletes_only_the_confirmed_selection_across_pages(self) -> None:
+        folder = self.ctx.config.download_dir
+        (folder / "all").write_bytes(b"literal filename")
+        for index in range(11):
+            (folder / f"file-{index:02}.zip").write_bytes(b"archive")
+        bundle = folder / "selected-folder"
+        bundle.mkdir()
+        (bundle / "part.bin").write_bytes(b"folder contents")
+
+        await self.send(Message(".menu"))
+        await self.press("Files")
+        await self.press("Select multiple")
+        await self.press(self.button_for("☐ all ·"))
+        await self.press(self.button_for("☐ file-00.zip"))
+        await self.press(self.button_for("✅ file-00.zip"))
+        await self.press("Next")
+        await self.press(self.button_for("☐ file-10.zip"))
+        await self.press(self.button_for("☐ selected-folder/"))
+        await self.press("Size")
+        self.assertIn("3 selected", self.page["text"])
+
+        await self.press("Delete selected (3)")
+        for name in ("all", "file-10.zip", "selected-folder"):
+            self.assertIn(f"`{name}`", self.page["text"])
+            self.assertTrue((folder / name).exists())
+        self.assertNotIn("`file-00.zip`", self.page["text"])
+        await self.press("Back")
+        self.assertIn("Delete selected (3)", self.buttons())
+        await self.press("Delete selected (3)")
+
+        denied = await self.press("Delete permanently", sender_id=7)
+        denied.assert_awaited_once_with("Only the userbot owner can use this menu.", alert=True)
+        self.assertTrue((folder / "all").exists())
+        await self.press("Delete permanently")
+        self.assertIn("Deleted 3 of 3 selected items", self.page["text"])
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), [
+            f"file-{index:02}.zip" for index in range(10)
+        ])
+
+    async def test_multiple_deletion_reports_failures_and_skips_replaced_items(self) -> None:
+        folder = self.ctx.config.download_dir
+        for name in ("busy.zip", "changed.zip", "ready.zip"):
+            (folder / name).write_bytes(b"archive")
+
+        await self.send(Message(".ls"))
+        await self.press("Select multiple")
+        for name in ("busy.zip", "changed.zip", "ready.zip"):
+            await self.press(self.button_for(f"☐ {name}"))
+        await self.press("Delete selected (3)")
+        (folder / "changed.zip").rename(folder / "old.zip")
+        (folder / "changed.zip").write_bytes(b"replacement")
+
+        def delete_if_available(download_dir: Path, name: str, *, exact: bool) -> tuple[bool, str]:
+            if name == "busy.zip":
+                raise PermissionError("File is busy")
+            return delete_download(download_dir, name, exact=exact)
+
+        with patch("bot.command_menus.delete_download", side_effect=delete_if_available):
+            await self.press("Delete permanently")
+
+        self.assertIn("Deleted 1 of 3 selected items", self.page["text"])
+        self.assertIn("`busy.zip` — Could not delete", self.page["text"])
+        self.assertIn("`changed.zip` — The item changed", self.page["text"])
+        self.assertTrue((folder / "busy.zip").is_file())
+        self.assertEqual((folder / "changed.zip").read_bytes(), b"replacement")
+        self.assertFalse((folder / "ready.zip").exists())
+        await self.press("Back to files")
+        self.assertIn("Select multiple", self.buttons())
 
     async def test_link_creation_and_listing_keep_access_urls_private(self) -> None:
         file_path = self.ctx.config.download_dir / "report.txt"

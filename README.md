@@ -62,6 +62,8 @@ Run the start command from the project folder and sign in when prompted. Send `.
 
 For magnets with text controls, use `.files <id> [folder <number>] [page]` to browse and `.select <id> 1,3-5` or `.select <id> all` to start downloading.
 
+To delete several downloads, open `.menu` → **Files** → **Select multiple**. Mark files or folders across pages, then choose **Delete selected** and confirm.
+
 Direct links from shared chats go to the owner's private chat. Use `--share` or **Share here** in `.links` to post a link in the current chat. Set `AUTO_DELETE=false` to keep uploaded files on disk. Append `--reuse` or `--fresh` to a download command when a saved copy is available.
 
 ## Delegate access

@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 import time
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -352,8 +353,16 @@ async def _retry_task(click: MenuClick, *, task_id: str, page: int, limit: int) 
     await show_tasks(click, history=True, page=page, limit=limit, notice=notice)
 
 
+@dataclass(frozen=True)
+class FileDeleteTarget:
+    name: str
+    path: Path
+    identity: tuple[int, int, int, int]
+
+
 def _file_page(
     ctx: AppContext, *, query: str, sort_by: str, page: int, notice: str = "",
+    selected: dict[str, FileDeleteTarget] | None = None,
 ) -> MenuPage:
     entries, info = list_downloads(ctx.config.download_dir, query=query, sort_by=sort_by)
     entries, page, pages = _page(entries, page, FILE_PAGE_SIZE)
@@ -366,29 +375,49 @@ def _file_page(
         lines.append("No matching files or folders." if query else "The folder is empty.")
     if notice:
         lines.append(notice)
+    if selected is not None:
+        lines.append(f"{len(selected)} selected. Tap an item to select or deselect it.")
+
+    show = partial(_show_files, query=query, sort_by=sort_by, selected=selected)
     back = partial(_show_files, query=query, sort_by=sort_by, page=page)
-    rows = [
-        [(f"{display_name(name, 42)}{'/' if folder else ''} · {format_bytes(size)}",
-          partial(_show_file, name=name, back=back))]
-        for name, size, folder in entries
-    ]
+    rows = []
+    for name, size, folder in entries:
+        label = f"{display_name(name, 42)}{'/' if folder else ''} · {format_bytes(size)}"
+        if selected is None:
+            action = partial(_show_file, name=name, back=back)
+        else:
+            mark = "✅" if name in selected else "☐"
+            label = f"{mark} {label}"
+            action = partial(
+                _toggle_file_selection, name=name, selected=selected, query=query, sort_by=sort_by, page=page,
+            )
+        rows.append([(label, action)])
+
     rows.append([
-        (f"{key.title()}{' ✓' if key == sort_by else ''}", partial(_show_files, query=query, sort_by=key))
+        (f"{key.title()}{' ✓' if key == sort_by else ''}", partial(show, sort_by=key))
         for key in ("name", "size", "date")
     ])
-    rows.append(_navigation(page, page < pages, lambda number: partial(
-        _show_files, query=query, sort_by=sort_by, page=number,
-    )))
-    if ctx.fileserver is not None:
-        rows.append([("Active links", _show_links)])
-    rows.append([("Menu", show_dashboard)])
+    rows.append(_navigation(page, page < pages, lambda number: partial(show, page=number)))
+    if selected is None:
+        if entries:
+            rows.append([("Select multiple", partial(back, selected={}))])
+        if ctx.fileserver is not None:
+            rows.append([("Active links", _show_links)])
+        rows.append([("Menu", show_dashboard)])
+    else:
+        if selected:
+            rows.append([(f"Delete selected ({len(selected)})", partial(
+                _confirm_delete_selected, targets=tuple(selected.values()), back=partial(show, page=page), files=back,
+            ))])
+        rows.append([("Cancel selection", back)])
     return MenuPage("\n".join(lines), rows)
 
 
 async def _show_files(
     click: MenuClick, *, query: str = "", sort_by: str = "name", page: int = 1, notice: str = "",
+    selected: dict[str, FileDeleteTarget] | None = None,
 ) -> None:
-    await click.show(_file_page(click.ctx, query=query, sort_by=sort_by, page=page, notice=notice))
+    await click.show(_file_page(click.ctx, query=query, sort_by=sort_by, page=page, notice=notice, selected=selected))
 
 
 async def open_files_menu(origin: Any, ctx: AppContext, args: str = "") -> bool:
@@ -420,33 +449,89 @@ def _file_identity(path: Path) -> tuple[int, int, int, int]:
     return stats.st_dev, stats.st_ino, stats.st_mtime_ns, stats.st_size
 
 
-async def _confirm_delete(click: MenuClick, *, name: str, back: MenuAction) -> None:
-    path = _get_file(click.ctx, name)
+def _get_delete_target(ctx: AppContext, name: str) -> FileDeleteTarget | None:
+    path = _get_file(ctx, name)
+    if path is None:
+        return None
     try:
-        identity = _file_identity(path) if path is not None else None
+        return FileDeleteTarget(name, path, _file_identity(path))
     except OSError:
-        identity = None
-    if identity is None or path is None:
+        return None
+
+
+def _delete_checked_file(ctx: AppContext, target: FileDeleteTarget) -> tuple[bool, str]:
+    try:
+        if _get_file(ctx, target.name) != target.path or _file_identity(target.path) != target.identity:
+            return False, "The item changed. Open it again to confirm deletion."
+        return delete_download(ctx.config.download_dir, target.name, exact=True)
+    except OSError:
+        return False, "Could not delete the selected item."
+
+
+async def _confirm_delete(click: MenuClick, *, name: str, back: MenuAction) -> None:
+    target = _get_delete_target(click.ctx, name)
+    if target is None:
         await click.show(MenuPage("This item is no longer available.", [[("Back", back)]]))
         return
     await click.show(_confirmation(
-        f"Delete `{display_name(path.name)}` from the download folder?",
-        "Delete permanently", partial(_delete_file, name=name, path=path, identity=identity, back=back), back,
+        f"Delete `{display_name(target.path.name)}` from the download folder?",
+        "Delete permanently", partial(_delete_file, target=target, back=back), back,
     ))
 
 
-async def _delete_file(
-    click: MenuClick, *, name: str, path: Path, identity: tuple[int, int, int, int], back: MenuAction,
-) -> None:
+async def _delete_file(click: MenuClick, *, target: FileDeleteTarget, back: MenuAction) -> None:
     await click.show(MenuPage("Deleting the selected item..."))
-    try:
-        if _get_file(click.ctx, name) != path or _file_identity(path) != identity:
-            notice = "The item changed. Open it again to confirm deletion."
-        else:
-            _, notice = delete_download(click.ctx.config.download_dir, name, exact=True)
-    except OSError:
-        notice = "Could not delete the selected item."
+    _, notice = _delete_checked_file(click.ctx, target)
     await click.show(MenuPage(notice, [[("Back to files", back)]]))
+
+
+async def _toggle_file_selection(
+    click: MenuClick, *, name: str, selected: dict[str, FileDeleteTarget], query: str, sort_by: str, page: int,
+) -> None:
+    updated = dict(selected)
+    notice = ""
+    if name in updated:
+        del updated[name]
+    else:
+        target = _get_delete_target(click.ctx, name)
+        if target is None or target.path != click.ctx.config.download_dir.resolve() / name:
+            notice = "This item is unavailable for selection."
+        else:
+            updated[name] = target
+    await _show_files(click, query=query, sort_by=sort_by, page=page, notice=notice, selected=updated)
+
+
+async def _confirm_delete_selected(
+    click: MenuClick, *, targets: tuple[FileDeleteTarget, ...], back: MenuAction, files: MenuAction, page: int = 1,
+) -> None:
+    visible, page, pages = _page(list(targets), page, FILE_PAGE_SIZE)
+    lines = [f"Permanently delete the selection ({len(targets)})?"]
+    lines.extend(f"• `{display_name(target.name)}`" for target in visible)
+    view = _confirmation(
+        "\n".join(lines), "Delete permanently", partial(_delete_selected_files, targets=targets, back=files), back,
+    )
+    if pages > 1:
+        view.text += f"\nPage {page}/{pages}"
+        view.rows.insert(0, _navigation(page, page < pages, lambda number: partial(
+            _confirm_delete_selected, targets=targets, back=back, files=files, page=number,
+        )))
+    await click.show(view)
+
+
+async def _delete_selected_files(
+    click: MenuClick, *, targets: tuple[FileDeleteTarget, ...], back: MenuAction,
+) -> None:
+    await click.show(MenuPage("Deleting the selected items..."))
+    failures = []
+    for target in targets:
+        deleted, reason = _delete_checked_file(click.ctx, target)
+        if not deleted:
+            failures.append(f"• `{display_name(target.name)}` — {reason}")
+    lines = [f"Deleted {len(targets) - len(failures)} of {len(targets)} selected items."]
+    lines.extend(failures[:FILE_PAGE_SIZE])
+    if len(failures) > FILE_PAGE_SIZE:
+        lines.append(f"{len(failures) - FILE_PAGE_SIZE} more items could not be deleted.")
+    await click.show(MenuPage("\n".join(lines), [[("Back to files", back)]]))
 
 
 def link_expiry_page(
