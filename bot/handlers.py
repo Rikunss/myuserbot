@@ -34,6 +34,7 @@ from .inline_menu import InlineMenu, MenuClick, display_name, is_owner_chat
 from .link_sources import LinkSource, LinkSourceError, is_html_page, resolve_http_source
 from .magnet_menu import MagnetSelection, format_magnet_page, get_magnet_page
 from .media import prepare_upload_paths
+from .mega import HANDLE as MEGA_HANDLE, MegaError, download_mega_file, list_mega_folder, parse_mega_share
 from .mirror import Aria2Client, TorrentFile, download_via_aria2
 from .progress import ProgressReporter, ProgressSnapshot
 from .queue import TaskQueue, TaskRecord, TaskScope
@@ -1138,6 +1139,25 @@ async def handle_link(
     except ValueError as exc:
         await safe_edit(event, str(exc))
         return
+    parts = raw.split()
+    mega_page = 1
+    try:
+        mega = parse_mega_share(parts[0]) if parts else None
+        if mega is not None and len(parts) > 1:
+            if not mega.is_folder or len(parts) != 3:
+                raise MegaError("Use `--page <number>` or `--file <file-id>` with a MEGA folder link.")
+            url, option, value = parts
+            if option == "--page" and value.isdecimal() and 0 < int(value):
+                mega_page = int(value)
+                raw = url
+            elif option == "--file" and MEGA_HANDLE.fullmatch(value):
+                raw = mega.file_url(value)
+                mega = parse_mega_share(raw)
+            else:
+                raise MegaError("Use `--page <number>` or `--file <file-id>` with a MEGA folder link.")
+    except MegaError as exc:
+        await command_feedback(event, ctx, str(exc))
+        return
     remote = _is_remote_source(raw)
     if remote and any(char.isspace() for char in raw):
         await safe_edit(event, usage)
@@ -1173,8 +1193,24 @@ async def handle_link(
     if ctx.queue is None:
         await safe_edit(event, "The task queue is unavailable.")
         return
+    if mega is not None and mega.is_folder:
+        from .download_menus import show_mega_folder
+
+        try:
+            folder = await list_mega_folder(mega)
+        except MegaError as exc:
+            await command_feedback(event, ctx, str(exc))
+            return
+        options = " ".join(
+            option for option in (
+                f"--ttl {ttl_arg}" if ttl_arg else "", "--share" if share else "", f"--{mode}" if mode != "ask" else "",
+            ) if option
+        )
+        await show_mega_folder(event, ctx, mega, folder, page=mega_page, options=options)
+        return None
+
     use_youtube = torrent_bytes is None and is_youtube_url(raw)
-    check_download_page = not use_youtube and _is_http_url(raw)
+    check_download_page = mega is None and not use_youtube and _is_http_url(raw)
 
     async def can_reuse(output: DownloadOutput) -> bool:
         try:
@@ -1187,6 +1223,10 @@ async def handle_link(
 
     async def fetch(task: TaskRecord, reporter: ProgressReporter, fresh: bool) -> DownloadOutput:
         assert task.temp_dir is not None
+        if mega is not None:
+            folder = create_task_download_dir(ctx, task, "mega")
+            path = await download_mega_file(mega, folder, reporter, task.cancel_event)
+            return resolve_task_output(path, folder)
 
         source = LinkSource(raw, media=use_youtube)
         if check_download_page:
@@ -1243,11 +1283,11 @@ async def handle_link(
     ) -> str:
         return await deliver_links(reporter.target, ctx, output, ttl_hours, share=share)
 
-    download_format = (f"video:{DEFAULT_MAX_RESOLUTION}" if use_youtube else "file") if remote else None
+    download_format = "mega-file" if mega is not None else (f"video:{DEFAULT_MAX_RESOLUTION}" if use_youtube else "file")
     retry_cmd = f"{raw} --ttl {ttl_arg}" if ttl_arg is not None else raw
     return await submit_download(
         event, ctx, DownloadRequest(
-            "link", source_label, download_format, retry_cmd if remote else None,
+            "link", source_label, download_format if remote else None, retry_cmd if remote else None,
             can_reuse=can_reuse if check_download_page else None,
         ),
         fetch, deliver, mode=mode, menu=menu,

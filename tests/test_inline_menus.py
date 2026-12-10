@@ -21,6 +21,7 @@ from bot.fileserver import FileServer, LinkStore
 from bot.handlers import AppContext, dispatch_message
 from bot.inline_menu import handle_menu_button, handle_menu_query
 from bot.link_sources import LinkSource
+from bot.mega import MegaFile, MegaFolder
 from bot.queue import TaskQueue
 from bot.speedtest import SpeedtestResult
 from bot.storage import delete_download
@@ -825,6 +826,58 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(paths[0].parent, paths[1].parent)
         self.assertTrue(paths[0].is_file())
         self.assertFalse(paths[1].parent.exists())
+
+    async def test_mega_folder_lists_files_and_downloads_only_the_file_selected(self) -> None:
+        url = "https://mega.nz/folder/Folder01#AAAAAAAAAAAAAAAAAAAAAA"
+        files = tuple(MegaFile(f"File{index:04d}", f"file-{index:02d}.zip", 3, ("nested",))
+                      for index in range(12))
+        folder = MegaFolder("Shared files", files)
+        await self.queue.start()
+
+        async def download(share, download_dir, reporter, cancel_event):
+            self.assertEqual(share.node, files[10].handle)
+            path = download_dir / files[10].name
+            path.write_bytes(b"zip")
+            return path
+
+        with (
+            patch("bot.handlers.list_mega_folder", return_value=folder) as listing,
+            patch("bot.handlers.download_mega_file", side_effect=download) as transfer,
+        ):
+            await self.send(Message(f".link {url}", chat_id=42))
+            self.assertIn("Shared files", self.page["text"])
+            self.assertIn("Page 1/2", self.page["text"])
+            self.assertEqual(self.queue.list_history(), [])
+            transfer.assert_not_awaited()
+            await self.press("Next")
+            self.assertIn("Page 2/2", self.page["text"])
+            await self.press("nested/file-10.zip")
+            self.assertIn("file-10.zip", self.page["text"])
+            self.assertEqual(self.queue.list_history(), [])
+            await self.press("2h")
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+            transfer.assert_awaited_once()
+            listing.assert_awaited_once()
+
+        entry, = self.links.list_active(limit=5)
+        self.assertEqual(entry.filename, files[10].name)
+        self.assertEqual(entry.file_path.read_bytes(), b"zip")
+        self.assertEqual(self.queue.list_history(1)[0]["retry_cmd"], f"{url}/file/{files[10].handle} --ttl 2h")
+
+    async def test_mega_folder_text_listing_supports_pages_and_file_ids(self) -> None:
+        url = "https://mega.nz/folder/Folder01#AAAAAAAAAAAAAAAAAAAAAA"
+        files = tuple(MegaFile(f"File{index:04d}", f"file-{index:02d}.zip", 3) for index in range(11))
+        self.ctx.magnet_menu_username = None
+        command = Message(f".link {url} --page 2", chat_id=42)
+        with patch("bot.handlers.list_mega_folder", return_value=MegaFolder("Shared", files)) as listing:
+            await self.send(command)
+            self.assertEqual(self.queue.list_history(), [])
+            self.assertIn("Page 2/2", command.edits[-1])
+            self.assertIn("`File0010`", command.edits[-1])
+            self.assertIn("--file <file-id>", command.edits[-1])
+            await self.send(Message(f".link {url} --file File0010 --ttl 1d", chat_id=42))
+            listing.assert_awaited_once()
+        self.assertEqual(self.queue.list_history(1)[0]["retry_cmd"], f"{url}/file/File0010 --ttl 1d")
 
     async def test_torrent_link_uses_the_original_reply_after_expiry_selection(self) -> None:
         await self.queue.start()

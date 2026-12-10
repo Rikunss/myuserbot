@@ -8,14 +8,16 @@ from functools import partial
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
-from .command_menus import link_expiry_page, open_files_menu, open_local_link_menu, show_tasks
+from .command_menus import _page, link_expiry_page, open_files_menu, open_local_link_menu, show_tasks
 from .download_tasks import parse_download_mode
 from .handlers import (
     AppContext,
+    FILE_PAGE_SIZE,
     _is_http_url,
     _is_remote_source,
     _parse_link_args,
     _thumbnail_url,
+    command_feedback,
     format_media_info,
     get_torrent_reply,
     handle_link,
@@ -25,7 +27,9 @@ from .handlers import (
     owns_command_message,
 )
 from .inline_menu import InlineMenu, MenuAction, MenuClick, MenuPage, display_name, is_owner_chat, open_inline_menu
+from .mega import MegaError, MegaFile, MegaFolder, MegaShare, parse_mega_share
 from .queue import TaskRecord
+from .storage import format_bytes
 from .ytdl import ALLOWED_RESOLUTIONS, DEFAULT_MAX_RESOLUTION, YtdlError, is_explicit_playlist_url, is_youtube_url
 
 
@@ -94,12 +98,14 @@ def _audio_page(url: str, back: MenuAction | None = None) -> MenuPage:
 
 def _remote_link_page(
     origin: Any, ctx: AppContext, source: str, *, back: MenuAction | None = None,
-    torrent: tuple[Any, str] | None = None,
+    torrent: tuple[Any, str] | None = None, filename: str = "",
 ) -> MenuPage:
     assert ctx.fileserver is not None
     title = "**Download and create a direct link**"
     if torrent is not None:
-        title += f"\n`{display_name(torrent[1])}`"
+        filename = torrent[1]
+    if filename:
+        title += f"\n`{display_name(filename)}`"
     if not is_owner_chat(origin, ctx):
         title += "\nThe link will be sent to your private chat."
     return link_expiry_page(
@@ -124,6 +130,60 @@ async def _choose_audio(click: MenuClick, *, url: str, back: MenuAction) -> None
 
 async def _choose_remote_expiry(click: MenuClick, *, source: str, back: MenuAction) -> None:
     await click.show(_remote_link_page(click.origin, click.ctx, source, back=back))
+
+
+def _mega_folder_page(share: MegaShare, folder: MegaFolder, page: int, options: str) -> MenuPage:
+    files, page, pages = _page(list(folder.files), page, FILE_PAGE_SIZE)
+    lines = [f"**MEGA folder** · `{display_name(folder.name)}`", f"Page {page}/{pages} · {len(folder.files)} files"]
+    rows = []
+    show = partial(_show_mega_folder_page, share=share, folder=folder, options=options)
+    back = partial(show, page=page)
+    for file in files:
+        lines.append(f"• `{file.handle}` · `{display_name(file.display_path, 100)}` · {format_bytes(file.size)}")
+        rows.append([(display_name(file.display_path, 55), partial(
+            _choose_mega_file, share=share, file=file, options=options, back=back,
+        ))])
+    navigation = []
+    if page > 1:
+        navigation.append(("Previous", partial(show, page=page - 1)))
+    if page < pages:
+        navigation.append(("Next", partial(show, page=page + 1)))
+    if navigation:
+        rows.append(navigation)
+    if not files:
+        lines.append("There are no downloadable files in this folder.")
+    return MenuPage("\n".join(lines), rows)
+
+
+async def _show_mega_folder_page(
+    click: MenuClick, *, share: MegaShare, folder: MegaFolder, page: int, options: str,
+) -> None:
+    await click.show(_mega_folder_page(share, folder, page, options))
+
+
+async def show_mega_folder(
+    origin: Any, ctx: AppContext, share: MegaShare, folder: MegaFolder, *, page: int, options: str,
+) -> None:
+    view = _mega_folder_page(share, folder, page, options)
+    if view.rows and await open_inline_menu(origin, ctx, view):
+        return
+    text = view.text
+    if folder.files:
+        prefix = ctx.config.cmd_prefix
+        text += f"\n\nDownload with `{prefix}link <folder-url> --file <file-id>`."
+        if len(folder.files) > FILE_PAGE_SIZE:
+            text += f"\nBrowse with `{prefix}link <folder-url> --page <number>`."
+    await command_feedback(origin, ctx, text)
+
+
+async def _choose_mega_file(
+    click: MenuClick, *, share: MegaShare, file: MegaFile, options: str, back: MenuAction,
+) -> None:
+    url = share.file_url(file.handle)
+    if options:
+        await _submit(click, command="link", source=url, option=options)
+    else:
+        await click.show(_remote_link_page(click.origin, click.ctx, url, back=back, filename=file.name))
 
 
 def _media_page(
@@ -197,6 +257,12 @@ async def open_download_menu(origin: Any, ctx: AppContext, cmd: str, args: str) 
         return False
     if _is_remote_source(source):
         if ctx.queue is None or any(character.isspace() for character in source):
+            return False
+        try:
+            mega = parse_mega_share(source)
+        except MegaError:
+            return False
+        if mega is not None and mega.is_folder:
             return False
         return await open_inline_menu(origin, ctx, _remote_link_page(origin, ctx, source)) is not None
     if source:

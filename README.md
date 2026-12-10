@@ -55,7 +55,7 @@ Run the start command from the project folder and sign in when prompted. Send `.
 | `.batch` | Queue up to 10 URLs. Put each URL on a new line in the same message. |
 | `.status`, `.cancel <id>`, `.history`, `.retry <id>` | View, cancel, or retry tasks. |
 | `.ls [keyword]`, `.del <filename>` | Browse or delete local downloads. |
-| `.link <url or filename> [--ttl 2h] [--share]` | Create an expiring link from a file URL, download page, or local file. |
+| `.link <url or filename> [--ttl 2h] [--share]` | Create an expiring link from a file URL, download page, MEGA share, or local file. |
 | `.links`, `.unlink <id>` | List or revoke direct links. |
 | `.sys`, `.ping`, `.speedtest`, `.logs`, `.restart` | Check or manage the userbot. |
 | `.profile` | Show the signed-in account's profile or the profile of a replied-to sender. |
@@ -119,6 +119,12 @@ ingress:
 Run `cloudflared tunnel run userbot-dl`, set `PUBLIC_BASE_URL=https://dl.example.com`, and restart the userbot.
 
 </details>
+
+### MEGA shares
+
+Install PyCryptodome in the bot's virtual environment with `.venv/bin/python -m pip install pycryptodome` on Termux or Linux, or `.\.venv\Scripts\python.exe -m pip install pycryptodome` on Windows. On Termux, install `clang` with `pkg install clang` if pip needs to build the package. Restart the bot after installing it.
+
+Send `.link <MEGA-url>` with a complete public file or folder link. For a folder, browse the file list and tap a file to choose its link expiry. With text controls, use `.link <folder-url> --page 2` to browse or `.link <folder-url> --file <file-id> --ttl 2h` to download a file from the list.
 
 ### Start on boot with Termux:Boot
 
