@@ -26,6 +26,14 @@ CancelHook = Callable[[], Awaitable[None]]
 FinishCallback = Callable[[str], Awaitable[None]]
 
 
+@dataclass(frozen=True)
+class TaskScope:
+    """The Telegram user and chat that can access a delegated task."""
+
+    user_id: int
+    chat_id: int
+
+
 @dataclass
 class TaskRecord:
     """A download, mirror, or link task shared between memory and SQLite."""
@@ -46,6 +54,7 @@ class TaskRecord:
     download_format: str | None = None
     download_output: str | None = None
     on_finish: FinishCallback | None = None
+    scope: TaskScope | None = None
 
 
 TaskRunner = Callable[[TaskRecord], Awaitable[str]]
@@ -98,6 +107,8 @@ class TaskQueue:
                     retry_cmd TEXT,
                     download_format TEXT,
                     download_output TEXT,
+                    requester_id INTEGER,
+                    request_chat_id INTEGER,
                     error TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
@@ -113,6 +124,10 @@ class TaskQueue:
                 conn.execute("ALTER TABLE tasks ADD COLUMN download_format TEXT")
             if "download_output" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN download_output TEXT")
+            if "requester_id" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN requester_id INTEGER")
+            if "request_chat_id" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN request_chat_id INTEGER")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS tasks_completed_downloads ON tasks(source, download_format, updated_at) "
                 "WHERE status = 'completed' AND download_output IS NOT NULL"
@@ -209,10 +224,10 @@ class TaskQueue:
             conn.execute(
                 """
                 INSERT INTO tasks (
-                    id, kind, source, status, temp_dir, partial_paths, retry_cmd, download_format, download_output, error,
-                    created_at, updated_at
+                    id, kind, source, status, temp_dir, partial_paths, retry_cmd, download_format,
+                    download_output, requester_id, request_chat_id, error, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
                     temp_dir = excluded.temp_dir,
@@ -232,6 +247,8 @@ class TaskQueue:
                     task.retry_cmd,
                     task.download_format,
                     task.download_output,
+                    task.scope.user_id if task.scope is not None else None,
+                    task.scope.chat_id if task.scope is not None else None,
                     task.error,
                     task.created_at,
                     time.time(),
@@ -268,21 +285,29 @@ class TaskQueue:
             ).fetchone()
         return dict(row) if row is not None else None
 
-    def find_active_download(self, source: str, download_format: str) -> TaskRecord | None:
+    def find_active_download(
+        self, source: str, download_format: str, *, scope: TaskScope | None = None,
+    ) -> TaskRecord | None:
         return next(
-            (task for task in self.get_active_tasks() if task.source == source and task.download_format == download_format),
+            (
+                task for task in self.get_active_tasks()
+                if task.scope == scope and task.source == source and task.download_format == download_format
+            ),
             None,
         )
 
-    def completed_downloads(self, source: str, download_format: str) -> list[str]:
+    def completed_downloads(
+        self, source: str, download_format: str, *, scope: TaskScope | None = None,
+    ) -> list[str]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT download_output FROM tasks
                 WHERE source = ? AND download_format = ? AND status = 'completed' AND download_output IS NOT NULL
+                AND requester_id IS ? AND request_chat_id IS ?
                 ORDER BY updated_at DESC
                 """,
-                (source, download_format),
+                (source, download_format, scope.user_id if scope else None, scope.chat_id if scope else None),
             ).fetchall()
         return [row["download_output"] for row in rows]
 
@@ -385,11 +410,13 @@ class TaskQueue:
         on_finish: FinishCallback | None = None,
         retry_cmd: str | None = None,
         download_format: str | None = None,
+        scope: TaskScope | None = None,
     ) -> TaskRecord:
         """Queue a new task and return its TaskRecord."""
-        task_id = uuid.uuid4().hex[:6]
-        while task_id in self._tasks:
+        with self._connect() as conn:
             task_id = uuid.uuid4().hex[:6]
+            while task_id in self._tasks or conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
+                task_id = uuid.uuid4().hex[:6]
 
         task_temp = self.temp_root / task_id
         task_temp.mkdir(parents=True, exist_ok=True)
@@ -400,6 +427,7 @@ class TaskQueue:
             retry_cmd=retry_cmd,
             download_format=download_format,
             on_finish=on_finish,
+            scope=scope,
             status="queued",
             temp_dir=task_temp,
             snapshot=ProgressSnapshot(stage="queued", filename=source[:60]),
@@ -453,10 +481,10 @@ class TaskQueue:
                 self._queue.task_done()
                 self._maybe_prune_history()
 
-    async def cancel(self, task_id: str) -> tuple[bool, str]:
+    async def cancel(self, task_id: str, *, scope: TaskScope | None = None) -> tuple[bool, str]:
         """Cancel a task by ID, stop its subprocesses, and delete partial files."""
         task = self._tasks.get(task_id.strip().lower())
-        if task is None:
+        if task is None or (scope is not None and task.scope != scope):
             return False, f"Task `{task_id}` was not found."
         if task.status in TERMINAL_STATUSES:
             return False, f"Task `{task_id}` is already `{task.status}`."
@@ -479,9 +507,9 @@ class TaskQueue:
         """List running and queued tasks."""
         return [t for t in self._tasks.values() if t.status in ACTIVE_STATUSES]
 
-    def format_status_text(self) -> str:
+    def format_status_text(self, *, scope: TaskScope | None = None) -> str:
         """Summarize running and queued tasks for .status."""
-        active = self.get_active_tasks()
+        active = [task for task in self.get_active_tasks() if scope is None or task.scope == scope]
         if not active:
             return "There are no running or queued tasks."
         blocks: list[str] = [f"**Tasks ({len(active)})**"]

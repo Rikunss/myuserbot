@@ -54,6 +54,16 @@ def create_task_download_dir(ctx: AppContext, task: TaskRecord, prefix: str) -> 
     return folder
 
 
+def resolve_task_output(path: Path, task_dir: Path) -> DownloadOutput:
+    """Keep delivery and cleanup inside the task's own download directory."""
+    path = path.resolve(strict=True)
+    if not path.is_relative_to(task_dir):
+        raise ValueError("The new download is outside its task folder.")
+    if path.is_file():
+        return DownloadOutput(task_dir, [path])
+    return DownloadOutput(task_dir)
+
+
 def _file_stamp(path: Path) -> tuple[int, int, int] | None:
     info = path.stat()
     if not S_ISREG(info.st_mode):
@@ -126,20 +136,23 @@ async def submit_download(
 ) -> TaskRecord | None:
     """Resolve duplicates and submit the requested delivery to the existing queue."""
     from .command_menus import open_task_menu, show_task
-    from .handlers import _ensure_space_or_reply, _make_reporter, owns_command_message, safe_edit
+    from .handlers import _ensure_space_or_reply, _make_reporter, delegated_task_scope, owns_command_message, safe_edit
 
     queue = ctx.queue
     assert queue is not None
     download_format = request.download_format
+    scope = delegated_task_scope(event)
 
     async def show_duplicate(active: TaskRecord) -> None:
         if menu is not None:
             await show_task(menu, task_id=active.id)
-        elif ctx.magnet_menu_username:
+        elif scope is None and ctx.magnet_menu_username:
             await open_task_menu(event, ctx, active.id)
         await safe_edit(event, f"Task `{active.id}` already has this source and format.")
 
-    if download_format is not None and (active := queue.find_active_download(request.source, download_format)):
+    if download_format is not None and (
+        active := queue.find_active_download(request.source, download_format, scope=scope)
+    ):
         await show_duplicate(active)
         return None
 
@@ -147,7 +160,7 @@ async def submit_download(
     if download_format is not None and mode != "fresh":
         candidates = (
             [retained] if retained is not None
-            else queue.completed_downloads(request.source, download_format)
+            else queue.completed_downloads(request.source, download_format, scope=scope)
         )
         for candidate in candidates:
             output = _resolve(candidate, ctx.config.download_dir)
@@ -183,7 +196,7 @@ async def submit_download(
         page = MenuPage(title, [[(reuse_label, reuse), ("Download again", download_again)]])
         if menu is not None:
             await menu.show(page)
-        elif not ctx.magnet_menu_username or not await open_inline_menu(event, ctx, page):
+        elif scope is not None or not ctx.magnet_menu_username or not await open_inline_menu(event, ctx, page):
             await safe_edit(event, f"{title}\nRepeat the command with `--reuse` or `--fresh`.")
         else:
             await safe_edit(event, "Choose how to use the completed copy in the reply.")
@@ -197,7 +210,9 @@ async def submit_download(
         return None
     if output is None and not await _ensure_space_or_reply(event, ctx):
         return None
-    if download_format is not None and (active := queue.find_active_download(request.source, download_format)):
+    if download_format is not None and (
+        active := queue.find_active_download(request.source, download_format, scope=scope)
+    ):
         await show_duplicate(active)
         return None
 
@@ -237,7 +252,7 @@ async def submit_download(
 
     task = queue.submit(
         request.kind, request.source, runner, on_finish=on_finish,
-        retry_cmd=request.retry_cmd, download_format=download_format,
+        retry_cmd=request.retry_cmd, download_format=download_format, scope=scope,
     )
     verb = "Queued reuse task" if output is not None else "Queued task"
     await safe_edit(event, f"{verb} `{task.id}` (`{request.kind}`).")

@@ -148,7 +148,7 @@ class Config:
 
     @property
     def db_path(self) -> Path:
-        """Path to the SQLite database for tasks and link tokens in DATA_DIR."""
+        """Path to the SQLite database for tasks, link tokens, and command grants."""
         return self.data_dir / "state.db"
 
     @classmethod

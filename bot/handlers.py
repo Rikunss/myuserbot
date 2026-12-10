@@ -1,4 +1,4 @@
-"""Parse and route userbot commands and respond by editing their messages."""
+"""Parse and route userbot commands and respond in the command chat."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .auth import is_owner
+from .auth import GRANTABLE_COMMANDS, CommandGrants, is_owner
 from .config import Config
 from .cookies import MAX_COOKIE_FILE_BYTES, CookieInputError, parse_youtube_cookies, write_youtube_cookies
 from .download_tasks import (
@@ -25,6 +25,7 @@ from .download_tasks import (
     DownloadRequest,
     create_task_download_dir,
     parse_download_mode,
+    resolve_task_output,
     submit_download,
 )
 from .fileserver import FileServer, LinkEntry, is_path_within_dir
@@ -34,7 +35,7 @@ from .magnet_menu import MagnetSelection, format_magnet_page, get_magnet_page
 from .media import prepare_upload_paths
 from .mirror import Aria2Client, TorrentFile, download_via_aria2
 from .progress import ProgressReporter, ProgressSnapshot
-from .queue import TaskQueue, TaskRecord
+from .queue import TaskQueue, TaskRecord, TaskScope
 from .speedtest import run_speedtest
 from .storage import (
     check_min_free_space,
@@ -109,6 +110,34 @@ class AppContext:
     inline_info_lookup: asyncio.Task[dict] | None = None
     pending_progress_deletions: set[asyncio.Task[None]] = field(default_factory=set)
     pending_menu_expirations: set[asyncio.Task[None]] = field(default_factory=set)
+    command_grants: CommandGrants = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.command_grants = CommandGrants(self.config.db_path, self.owner_id)
+
+
+class DelegatedCommand:
+    """Keep the incoming command as context and edit a bot-authored reply."""
+
+    def __init__(self, origin: Any, scope: TaskScope) -> None:
+        self.origin = origin
+        self.scope = scope
+        self._response = None
+        self._edit_lock = asyncio.Lock()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.origin, name)
+
+    async def edit(self, text: str) -> None:
+        async with self._edit_lock:
+            if self._response is None:
+                self._response = await self.origin.reply(text, link_preview=False)
+            else:
+                await self._response.edit(text, link_preview=False)
+
+
+def delegated_task_scope(event: Any) -> TaskScope | None:
+    return event.scope if isinstance(event, DelegatedCommand) else None
 
 
 def parse_command(text: str | None, prefix: str) -> tuple[str, str] | None:
@@ -145,7 +174,9 @@ async def safe_edit(target: Any, text: str) -> bool:
 
 
 def owns_command_message(event: Any, ctx: AppContext) -> bool:
-    return ctx.self_id is None or getattr(event, "sender_id", None) == ctx.self_id
+    return not isinstance(event, DelegatedCommand) and (
+        ctx.self_id is None or getattr(event, "sender_id", None) == ctx.self_id
+    )
 
 
 async def command_feedback(event: Any, ctx: AppContext, text: str) -> Any:
@@ -153,6 +184,45 @@ async def command_feedback(event: Any, ctx: AppContext, text: str) -> Any:
     if owns_command_message(event, ctx):
         return event if await safe_edit(event, text) else None
     return await event.reply(text)
+
+
+async def handle_access(event: Any, cmd: str, args: str, ctx: AppContext) -> None:
+    """List, grant, or revoke access from the owner's command."""
+    if cmd == "access":
+        from .command_menus import handle_access_menu
+
+        await handle_access_menu(event, ctx, args)
+        return
+
+    prefix = ctx.config.cmd_prefix
+    parts = args.replace(",", " ").split()
+    user_id = None
+    if parts and re.fullmatch(r"[0-9]{1,19}", parts[0]):
+        user_id = int(parts.pop(0))
+    elif getattr(event, "is_reply", False):
+        reply = await event.get_reply_message()
+        user_id = getattr(reply, "sender_id", None)
+    if not isinstance(user_id, int) or not 0 < user_id < 2**63:
+        await command_feedback(event, ctx, "Enter a Telegram user ID or reply to a message from that user.")
+        return
+    if user_id in {ctx.owner_id, ctx.self_id}:
+        await command_feedback(event, ctx, "Choose a Telegram user other than the owner or userbot account.")
+        return
+
+    commands = {part.removeprefix(prefix).lower() for part in parts}
+    try:
+        remaining = ctx.command_grants.update(user_id, commands, grant=(cmd == "grant"))
+    except ValueError:
+        choices = ", ".join(f"`{prefix}{command}`" for command in sorted(GRANTABLE_COMMANDS))
+        await command_feedback(event, ctx, f"Choose from {choices}.")
+        return
+
+    listed = ", ".join(f"`{prefix}{command}`" for command in remaining)
+    message = (
+        f"User `{user_id}` can use {listed}." if listed
+        else f"User `{user_id}` has no delegated commands."
+    )
+    await command_feedback(event, ctx, message)
 
 
 def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
@@ -199,6 +269,13 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
             f"`{p}link [url|filename] [--ttl 2h] [--share]` — Create or explicitly share a direct link\n"
             f"`{p}links [page]` — Show active direct links and their remaining time\n"
             f"`{p}unlink <id>` — Revoke a direct link",
+        ),
+        "access": (
+            "Command Access",
+            f"`{p}grant <user_id> <commands>` — Grant one or more commands\n"
+            f"`{p}revoke <user_id> [commands]` — Remove selected commands or all access\n"
+            f"`{p}access [page]` — View users and revoke access from the menu\n"
+            f"Reply to a user's message to use `{p}grant` or `{p}revoke` without their ID.",
         ),
     }
 
@@ -413,6 +490,11 @@ async def handle_yt(
         return
 
     url = tokens[0]
+    delegated = delegated_task_scope(event) is not None
+    if delegated and not _is_http_url(url):
+        await safe_edit(event, "Use an HTTP or HTTPS URL.")
+        return
+
     convert_mp3 = False
     max_res = DEFAULT_MAX_RESOLUTION
 
@@ -445,11 +527,12 @@ async def handle_yt(
 
     async def fetch(task: TaskRecord, reporter: ProgressReporter, _fresh: bool) -> DownloadOutput:
         assert task.temp_dir is not None
+        download_dir = create_task_download_dir(ctx, task, kind) if delegated else ctx.config.download_dir
         out_path = await download_media(
             url,
-            download_dir=ctx.config.download_dir,
+            download_dir=download_dir,
             temp_dir=task.temp_dir,
-            cookies_file=ctx.config.active_ytdlp_cookies_file,
+            cookies_file=None if delegated else ctx.config.active_ytdlp_cookies_file,
             audio_only=audio_only,
             convert_mp3=convert_mp3,
             max_resolution=max_res,
@@ -458,6 +541,8 @@ async def handle_yt(
             cancel_event=task.cancel_event,
             register_cancel_hook=task.cancel_hooks.append,
         )
+        if delegated:
+            return resolve_task_output(out_path, download_dir)
         ctx.queue.track_partial_path(task, out_path)
         return DownloadOutput(out_path)
 
@@ -514,18 +599,23 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuCli
         torrent_bytes, source_label = torrent_data
 
     is_magnet = uri.lower().startswith("magnet:")
+    delegated = delegated_task_scope(event) is not None
+    if delegated and uri and not (_is_http_url(uri) or _is_magnet_url(uri)):
+        await safe_edit(event, "Use an HTTP or HTTPS URL or a magnet link.")
+        return
+
     download_format = ("magnet:selected" if is_magnet else "file") if uri else None
 
     async def fetch(task: TaskRecord, reporter: ProgressReporter, fresh: bool) -> DownloadOutput:
         assert ctx.mirror is not None
         download_dir = ctx.config.download_dir
         selected_paths: list[Path] = []
-        if is_magnet or fresh:
+        if is_magnet or fresh or delegated:
             download_dir = create_task_download_dir(ctx, task, "mirror")
 
         async def _choose_files(files: list[TorrentFile]) -> set[int]:
             choice = asyncio.get_running_loop().create_future()
-            selection = MagnetSelection(files, download_dir, choice, task.cancel_event)
+            selection = MagnetSelection(files, download_dir, choice, task.cancel_event, scope=task.scope)
             ctx.queue.set_status(task, "selecting")
             task.snapshot = ProgressSnapshot(stage="selecting files", filename="Magnet")
             ctx.magnet_selections[task.id] = selection
@@ -534,7 +624,7 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuCli
                 view = get_magnet_page(selection, 0, 1)
                 message = format_magnet_page(task.id, selection, view, prefix=prefix)
                 username = ctx.magnet_menu_username
-                if ctx.client is not None and username:
+                if not delegated and ctx.client is not None and username:
                     try:
                         await asyncio.wait_for(
                             send_inline_menu(ctx.client, username, event, f"magnet:{task.id}"), timeout=10
@@ -560,14 +650,11 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuCli
             reporter=reporter,
             cancel_event=task.cancel_event,
             register_cancel_hook=task.cancel_hooks.append,
-            track_path=None if is_magnet else lambda p: ctx.queue.track_partial_path(task, p),
+            track_path=None if is_magnet or delegated else lambda p: ctx.queue.track_partial_path(task, p),
             choose_files=_choose_files if is_magnet else None,
         )
-        if fresh and not is_magnet:
-            out_path = out_path.resolve(strict=True)
-            if not out_path.is_relative_to(download_dir):
-                raise ValueError("The new download is outside its task folder.")
-            return DownloadOutput(download_dir, [out_path] if out_path.is_file() else None)
+        if not is_magnet and (fresh or delegated):
+            return resolve_task_output(out_path, download_dir)
         ctx.queue.track_partial_path(task, out_path)
         return DownloadOutput(out_path, selected_paths if is_magnet else None)
 
@@ -575,6 +662,14 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuCli
         event, ctx, DownloadRequest("mirror", source_label, download_format, uri or None),
         fetch, partial(deliver_upload, event, ctx), mode=mode, menu=menu,
     )
+
+
+def _pending_magnet_selection(event: Any, ctx: AppContext, task_id: str) -> MagnetSelection | None:
+    selection = ctx.magnet_selections.get(task_id.lower())
+    scope = delegated_task_scope(event)
+    if selection is not None and selection.pending and (scope is None or selection.scope == scope):
+        return selection
+    return None
 
 
 async def handle_files(event: Any, args: str, ctx: AppContext) -> None:
@@ -593,8 +688,8 @@ async def handle_files(event: Any, args: str, ctx: AppContext) -> None:
         return
 
     task_id = parts[0].lower()
-    selection = ctx.magnet_selections.get(task_id)
-    if selection is None or not selection.pending:
+    selection = _pending_magnet_selection(event, ctx, task_id)
+    if selection is None:
         await safe_edit(event, "This magnet task is no longer waiting for a file selection.")
         return
     try:
@@ -631,8 +726,8 @@ async def handle_select(event: Any, args: str, ctx: AppContext) -> None:
         await safe_edit(event, f"Use `{ctx.config.cmd_prefix}select <id> <1,3-5|all>`.")
         return
     task_id, raw = parts
-    selection = ctx.magnet_selections.get(task_id.lower())
-    if selection is None or not selection.pending:
+    selection = _pending_magnet_selection(event, ctx, task_id)
+    if selection is None:
         await safe_edit(event, "This magnet task is no longer waiting for a file selection.")
         return
 
@@ -722,7 +817,7 @@ async def handle_status(event: Any, ctx: AppContext) -> None:
     if ctx.queue is None:
         await safe_edit(event, "The task queue is unavailable.")
         return
-    await safe_edit(event, ctx.queue.format_status_text())
+    await safe_edit(event, ctx.queue.format_status_text(scope=delegated_task_scope(event)))
 
 
 async def handle_cancel(event: Any, args: str, ctx: AppContext) -> None:
@@ -734,7 +829,7 @@ async def handle_cancel(event: Any, args: str, ctx: AppContext) -> None:
     if not task_id:
         await safe_edit(event, f"Use `{ctx.config.cmd_prefix}cancel <id>`.")
         return
-    _, msg = await ctx.queue.cancel(task_id)
+    _, msg = await ctx.queue.cancel(task_id, scope=delegated_task_scope(event))
     await safe_edit(event, msg)
 
 
@@ -751,6 +846,10 @@ def _is_http_url(url: str) -> bool:
         return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
     except ValueError:
         return False
+
+
+def _is_magnet_url(url: str) -> bool:
+    return url.lower().startswith("magnet:?") and not any(char.isspace() for char in url)
 
 
 def _thumbnail_url(metadata: dict) -> str | None:
@@ -791,16 +890,17 @@ async def handle_info(event: Any, args: str, ctx: AppContext) -> None:
         await safe_edit(event, "Use the URL of a single video to preview it.")
         return
 
+    delegated = delegated_task_scope(event) is not None
     await safe_edit(event, "Checking media metadata...")
     try:
-        metadata = await inspect_metadata(url, cookies_file=ctx.config.active_ytdlp_cookies_file)
+        metadata = await inspect_metadata(url, cookies_file=None if delegated else ctx.config.active_ytdlp_cookies_file)
     except (OSError, YtdlError) as exc:
         await safe_edit(event, f"Could not load the preview ({exc}).")
         return
 
     text = format_media_info(metadata)
     shown_inline = False
-    if ctx.client is not None and ctx.magnet_menu_username and ctx.queue is not None:
+    if not delegated and ctx.client is not None and ctx.magnet_menu_username and ctx.queue is not None:
         from .download_menus import open_media_menu
 
         shown_inline = await open_media_menu(event, ctx, url, text, available_video_heights(metadata))
@@ -889,8 +989,7 @@ async def handle_batch(event: Any, args: str, ctx: AppContext) -> int | None:
     results: list[str] = []
     seen: set[str] = set()
     for index, url in enumerate(urls, start=1):
-        is_magnet = url.lower().startswith("magnet:?") and not any(c.isspace() for c in url)
-        if not (_is_http_url(url) or is_magnet):
+        if not (_is_http_url(url) or _is_magnet_url(url)):
             results.append(f"• URL {index} — invalid URL.")
             continue
         if url in seen:
@@ -1320,16 +1419,27 @@ async def handle_retry(event: Any, args: str, ctx: AppContext) -> TaskRecord | N
 
 
 async def dispatch_message(event: Any, ctx: AppContext) -> bool:
-    """Handle messages from the owner that start with the command prefix."""
-    sender_id = getattr(event, "sender_id", None)
-    if not is_owner(sender_id, ctx.owner_id):
-        return False
-
+    """Handle commands from the owner and users with the required grant."""
     parsed = parse_command(getattr(event, "raw_text", None), ctx.config.cmd_prefix)
     if parsed is None:
         return False
 
     cmd, args = parsed
+    sender_id = getattr(event, "sender_id", None)
+    owner = is_owner(sender_id, ctx.owner_id)
+    if not owner:
+        chat_id = getattr(event, "chat_id", None)
+        if (
+            not isinstance(sender_id, int) or sender_id <= 0
+            or not isinstance(chat_id, int)
+            or not ctx.command_grants.allowed(sender_id, cmd)
+        ):
+            return False
+        event = DelegatedCommand(event, TaskScope(sender_id, chat_id))
+
+    if owner and cmd in {"grant", "revoke", "access"}:
+        await handle_access(event, cmd, args, ctx)
+        return True
     if cmd == "menu":
         from .command_menus import handle_dashboard
 
@@ -1340,7 +1450,7 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
 
         await handle_grab(event, args, ctx)
         return True
-    if ctx.client is not None and ctx.magnet_menu_username:
+    if owner and ctx.client is not None and ctx.magnet_menu_username:
         from .command_menus import open_command_menu
         from .download_menus import open_download_menu
 
@@ -1388,7 +1498,7 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         return True
     if cmd == "mirror":
         task = await handle_mirror(event, args, ctx)
-        if task is not None and not args and ctx.magnet_menu_username:
+        if owner and task is not None and not args and ctx.magnet_menu_username:
             from .command_menus import open_tasks_menu
 
             await open_tasks_menu(event, ctx)

@@ -264,6 +264,7 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
                 "Mirror & Storage": "`!mirror <url|magnet>`",
                 "Tasks": "`!history [count]`",
                 "Direct Links": "`!unlink <id>`",
+                "Command Access": "`!grant <user_id> <commands>`",
             }
             self.assertEqual(list(buttons), ["Tasks", "Files", "Links", "System", "Help"])
             denied = await press(buttons["Help"], sender_id=7)

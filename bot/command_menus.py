@@ -1,7 +1,9 @@
-"""Interactive task, file, direct-link, and system controls."""
+"""Interactive task, file, direct-link, access, and system controls."""
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import math
 import time
 from functools import partial
@@ -9,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 from urllib.parse import quote
 
+from .auth import GRANTABLE_COMMANDS
 from .fileserver import LinkEntry
 from .handlers import (
     FILE_PAGE_SIZE,
@@ -43,8 +46,12 @@ from .inline_menu import (
     open_inline_menu,
     schedule_menu_expiry,
 )
+from .profile import telegram_user_names
 from .storage import delete_download, format_bytes, format_duration, list_downloads, resolve_safe_download_path
 
+logger = logging.getLogger("userbot.command_menus")
+ACCESS_PAGE_SIZE = 10
+ACCESS_NAME_TIMEOUT = 5
 TASK_PAGE_SIZE = 5
 PageItem = TypeVar("PageItem")
 
@@ -102,6 +109,119 @@ async def handle_dashboard(origin: Any, ctx: AppContext) -> None:
         return
     message = await command_feedback(origin, ctx, build_help_text(ctx.config.cmd_prefix))
     schedule_menu_expiry(ctx, message)
+
+
+async def _lookup_access_name(ctx: AppContext, user_id: int) -> str | None:
+    lookup = getattr(ctx.client, "get_entity", None)
+    if lookup is None:
+        return None
+    try:
+        user = await asyncio.wait_for(lookup(user_id), timeout=ACCESS_NAME_TIMEOUT)
+    except Exception as exc:
+        logger.debug("Could not resolve a granted Telegram user (%s).", type(exc).__name__)
+        return None
+    if getattr(user, "id", None) != user_id:
+        return None
+    if getattr(user, "deleted", False):
+        return "Deleted account"
+
+    name, username = telegram_user_names(user)
+    name = display_name(name, 64)
+    if name and username:
+        return f"{name} (@{username})"
+    return name or (f"@{username}" if username else None)
+
+
+async def _access_page(ctx: AppContext, page: int, *, notice: str = "", strict: bool = False) -> MenuPage:
+    users, current_page, pages = _page(list(ctx.command_grants.list_grants().items()), page, ACCESS_PAGE_SIZE)
+    if strict and page != current_page:
+        return MenuPage(f"Page out of range. Choose a page from 1 to {pages}.")
+
+    prefix = ctx.config.cmd_prefix
+    choices = ", ".join(f"`{prefix}{command}`" for command in sorted(GRANTABLE_COMMANDS))
+    lines = ["**Command Access**", f"Grantable commands are {choices}."]
+    if notice:
+        lines.append(notice)
+    if not users:
+        lines.append("No users have been granted access.")
+    if pages > 1:
+        lines.append(f"Page {current_page}/{pages}")
+
+    names = await asyncio.gather(*(_lookup_access_name(ctx, user_id) for user_id, _ in users))
+    rows = []
+    for (user_id, commands), resolved_name in zip(users, names):
+        name = resolved_name or "Name unavailable"
+        listed = ", ".join(f"`{prefix}{command}`" for command in commands)
+        lines.append(f"`{user_id}` · `{name}`\n{listed}")
+        rows.append([(f"{display_name(name, 40)} · {user_id}", partial(
+            _show_access_user, user_id=user_id, name=name, page=current_page,
+        ))])
+    rows.append(_navigation(current_page, current_page < pages, lambda number: partial(_show_access, page=number)))
+    return MenuPage("\n\n".join(lines), rows)
+
+
+async def handle_access_menu(origin: Any, ctx: AppContext, args: str) -> None:
+    prefix = ctx.config.cmd_prefix
+    try:
+        page = int(args) if args else 1
+        if page < 1:
+            raise ValueError
+    except ValueError:
+        await command_feedback(origin, ctx, f"Use `{prefix}access [page]`.")
+        return
+
+    view = await _access_page(ctx, page, strict=True)
+    text = view.text
+    if view.rows:
+        if await open_inline_menu(origin, ctx, view):
+            return
+        text += f"\n\nUse `{prefix}revoke <user_id> [commands]` to remove access."
+    await command_feedback(origin, ctx, text)
+
+
+async def _show_access(click: MenuClick, *, page: int, notice: str = "") -> None:
+    await click.show(await _access_page(click.ctx, page, notice=notice))
+
+
+async def _show_access_user(
+    click: MenuClick, *, user_id: int, name: str, page: int, notice: str = "",
+) -> None:
+    commands = click.ctx.command_grants.commands_for(user_id)
+    if not commands:
+        await _show_access(click, page=page, notice=notice or "This user has no active grants.")
+        return
+
+    prefix = click.ctx.config.cmd_prefix
+    listed = ", ".join(f"`{prefix}{command}`" for command in commands)
+    lines = [f"**{user_id}** · `{name}`", listed]
+    if notice:
+        lines.append(notice)
+    confirm = partial(_confirm_access_revoke, user_id=user_id, name=name, page=page)
+    rows = []
+    if len(commands) > 1:
+        rows = [[(f"Revoke {prefix}{command}", partial(confirm, command=command))] for command in commands]
+    rows.append([("Back", partial(_show_access, page=page)), ("Revoke all access", confirm)])
+    await click.show(MenuPage("\n\n".join(lines), rows))
+
+
+async def _confirm_access_revoke(
+    click: MenuClick, *, user_id: int, name: str, page: int, command: str | None = None,
+) -> None:
+    prefix = click.ctx.config.cmd_prefix
+    label = "Revoke all access" if command is None else f"Revoke {prefix}{command}"
+    await click.show(_confirmation(
+        f"{label} for `{name}` (ID `{user_id}`)?",
+        label,
+        partial(_revoke_access, user_id=user_id, name=name, page=page, command=command),
+        partial(_show_access_user, user_id=user_id, name=name, page=page),
+    ))
+
+
+async def _revoke_access(click: MenuClick, *, user_id: int, name: str, page: int, command: str | None) -> None:
+    click.ctx.command_grants.update(user_id, {command} if command else set(), grant=False)
+    prefix = click.ctx.config.cmd_prefix
+    notice = f"Revoked `{prefix}{command}` for `{user_id}`." if command else f"Removed access for `{user_id}`."
+    await _show_access_user(click, user_id=user_id, name=name, page=page, notice=notice)
 
 
 def _task_page(

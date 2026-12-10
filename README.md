@@ -39,8 +39,20 @@ A personal Telegram userbot built with Python `asyncio` and Telethon. It runs ar
    - `.ping` edits the message to show `Pong! <number> ms`.
    - `.sys` shows uptime, available internal and SD card storage, RAM usage, the bot's RSS, and battery information when Termux:API is installed.
 
-4. Send `.ping` to the userbot from a different Telegram account and confirm the command is ignored.
+4. Send `.ping` to the userbot from an account with no grants and confirm the command is ignored.
 5. Check `~/.userbot/userbot.log` and confirm that it contains neither the `API_HASH` value nor the session string.
+
+## Grant Command Access
+
+From the owner's Telegram account, send `.grant 123456789 mirror yt` to give that user two commands. You can also reply to the user's message with `.grant mirror yt`.
+
+Send `.access` to see each user's Telegram display name, username when available, ID, and granted commands. Tap a user to revoke one command or all access, then confirm. Use **Next** or send `.access 2` to open the next page. If Telegram can't resolve a name, you can still select the user by ID.
+
+- Grantable commands are `.mirror`, `.yt`, `.ytaudio`, `.info`, and `.ping`.
+- In a chat without inline menus, `.access` shows the roster as text. Send `.revoke 123456789 yt` to remove one command or `.revoke 123456789` to clear that user's grants. In a reply to the user, the ID is optional.
+- Grants take effect immediately and are saved in `DATA_DIR/state.db`. Revoking a grant applies to new commands. The owner can cancel jobs that are already queued or running.
+
+Granted users send text commands in a DM to the userbot or in a shared chat. The bot replies with progress and uploads in that chat. `.mirror` accepts HTTP(S) URLs, magnet links, and replies to `.torrent` attachments. Use `.files <id>` and `.select <id> <files|all>` to choose files from a magnet. Users with a download grant can use `.status` and `.cancel <id>` for their own tasks in the chat where they started them. Saved downloads are available for reuse by the original requester in that chat.
 
 ## Stage 2 Manual Test
 
@@ -87,6 +99,7 @@ The menus appear as replies, and only the userbot owner can use their buttons. S
 | `.status` or `.history [count]` | Page through active or recent tasks. Confirm cancellation or retry an eligible task with a saved source. Bare `.cancel` and `.retry` also open these menus. |
 | `.ls [keyword]` or `.del` | Browse files, sort by name, size, or date, and select an item to create a link or confirm deletion. Type a keyword after `.ls` to filter names. |
 | `.links [page]` or `.unlink` | Browse active links, send one privately, or confirm sharing or revocation. |
+| `.access [page]` | Browse granted users and revoke their commands. |
 | `.sys` | Refresh system status, ping, or start a speed test with progress. The private owner chat also has log-length presets and a restart confirmation. |
 | `.yt <url>` or `.ytaudio <url>` | Choose a resolution limit or audio format. An explicit resolution or `mp3` starts the download directly. |
 | `.info <url>` | Preview a video, then choose video, audio, or direct-link options. For a standalone preview, type `@your_bot info <url>` in Telegram. |

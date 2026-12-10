@@ -14,6 +14,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger("userbot.profile")
 
 
+def telegram_user_names(user: Any) -> tuple[str, str | None]:
+    """Return a Telegram user's display name and username."""
+    name = " ".join(part for part in (getattr(user, "first_name", None), getattr(user, "last_name", None)) if part)
+    aliases = getattr(user, "usernames", None) or []
+    username = getattr(user, "username", None) or next((alias.username for alias in aliases if alias.active), None)
+    return name.strip(), username
+
+
 async def handle_profile(event: Any, ctx: AppContext) -> None:
     client = ctx.client
     if client is None:
@@ -49,9 +57,8 @@ async def handle_profile(event: Any, ctx: AppContext) -> None:
         full = result.full_user
         user = next((entry for entry in result.users if isinstance(entry, User) and entry.id == user.id), user)
 
-    name = " ".join(part for part in (user.first_name, user.last_name) if part).strip() or "Telegram user"
-    username = user.username or next((alias.username for alias in (user.usernames or []) if alias.active), None)
-    lines = ["<b>Telegram profile</b>", f"<b>Name</b> {escape(name)}"]
+    name, username = telegram_user_names(user)
+    lines = ["<b>Telegram profile</b>", f"<b>Name</b> {escape(name or 'Telegram user')}"]
     if username:
         lines.append(f"<b>Username</b> @{escape(username)}")
     lines.append(f"<b>User ID</b> <code>{user.id}</code>")

@@ -12,6 +12,7 @@ from .storage import check_min_free_space, format_bytes
 
 if TYPE_CHECKING:
     from .handlers import AppContext
+    from .queue import TaskScope
 
 PAGE_SIZE = 10
 
@@ -33,6 +34,7 @@ class MagnetSelection:
     folders: list[MagnetFolder] = field(init=False)
     marked: set[int] = field(default_factory=set)
     menu_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    scope: TaskScope | None = None
 
     def __post_init__(self) -> None:
         paths = [item.path.relative_to(self.download_dir).parts for item in self.files]

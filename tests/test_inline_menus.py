@@ -248,6 +248,63 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         for command in (".status", ".ls", ".links", ".sys"):
             self.assertIn(command, message.edits[-1])
 
+    async def test_access_menu_shows_users_and_confirms_each_revocation(self) -> None:
+        await self.send(Message(".grant 71 mirror yt", chat_id=42))
+        await self.send(Message(".grant 72 mirror", chat_id=42))
+
+        async def get_entity(user_id: int) -> SimpleNamespace:
+            if user_id == 72:
+                raise ValueError("Telegram user is unavailable")
+            return SimpleNamespace(id=user_id, first_name="Alice", last_name="Nguyen", username="alice")
+
+        self.client.get_entity = AsyncMock(side_effect=get_entity)
+        await self.send(Message(".access", chat_id=42))
+        self.assertIn("`71` · `Alice Nguyen (@alice)`\n`.mirror`, `.yt`", self.page["text"])
+        self.assertIn("`72` · `Name unavailable`\n`.mirror`", self.page["text"])
+
+        await self.press(self.button_for("Alice Nguyen"))
+        await self.press("Revoke .yt")
+        self.assertIn("ID `71`", self.page["text"])
+        self.assertEqual(self.ctx.command_grants.commands_for(71), ["mirror", "yt"])
+        denied = await self.press("Revoke .yt", sender_id=72)
+        denied.assert_awaited_once_with("Only the userbot owner can use this menu.", alert=True)
+        self.assertTrue(self.ctx.command_grants.allowed(71, "yt"))
+        await self.press("Revoke .yt")
+        self.assertFalse(self.ctx.command_grants.allowed(71, "yt"))
+        self.assertTrue(self.ctx.command_grants.allowed(71, "mirror"))
+
+        await self.press("Revoke all access")
+        await self.press("Revoke all access")
+        self.assertEqual(self.ctx.command_grants.list_grants(), {72: ["mirror"]})
+        self.assertNotIn("Alice Nguyen", self.page["text"])
+        await self.press(self.button_for("Name unavailable"))
+        await self.press("Revoke all access")
+        await self.press("Revoke all access")
+        self.assertEqual(self.ctx.command_grants.list_grants(), {})
+        self.assertIn("No users have been granted access.", self.page["text"])
+
+    async def test_access_menu_paginates_and_returns_to_the_roster_after_revocation(self) -> None:
+        for user_id in range(71, 82):
+            self.ctx.command_grants.update(user_id, {"mirror"}, grant=True)
+        self.client.get_entity = AsyncMock(side_effect=lambda user_id: SimpleNamespace(id=user_id, first_name="Alex"))
+
+        await self.send(Message(".access", chat_id=42))
+        self.assertIn("Page 1/2", self.page["text"])
+        self.assertIn("Alex · 80", self.buttons())
+        self.assertNotIn("Alex · 81", self.buttons())
+        await self.press("Next")
+        self.assertIn("Page 2/2", self.page["text"])
+        self.assertIn("Previous", self.buttons())
+        self.assertIn("Alex · 81", self.buttons())
+        await self.press("Alex · 81")
+        await self.press("Revoke all access")
+        await self.press("Revoke all access")
+
+        self.assertNotIn(81, self.ctx.command_grants.list_grants())
+        self.assertIn("Alex · 80", self.buttons())
+        self.assertNotIn("Previous", self.buttons())
+        self.assertNotIn("Next", self.buttons())
+
     async def test_dashboard_expires_after_idle_and_restarts_timer_after_action(self) -> None:
         posted = SimpleNamespace(delete=AsyncMock())
         command = Message(".menu")
