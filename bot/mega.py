@@ -16,7 +16,7 @@ from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 from .progress import ProgressReporter, ProgressSnapshot
-from .storage import get_storage_info
+from .storage import format_bytes, get_storage_info
 
 try:
     import aiohttp
@@ -307,8 +307,13 @@ async def download_mega_file(
                             stage="download", filename=path.name, total=total, downloaded=downloaded,
                             speed=speed, eta=(total - downloaded) / speed,
                         ))
-        except (aiohttp.ClientError, asyncio.TimeoutError, asyncio.IncompleteReadError):
-            raise MegaError("The MEGA file transfer did not complete.") from None
+        except (aiohttp.ClientError, asyncio.TimeoutError, asyncio.IncompleteReadError) as exc:
+            reason = type(exc).__name__
+            if isinstance(exc, aiohttp.ClientResponseError) and exc.status:
+                reason = f"HTTP {exc.status}"
+            written = format_bytes(downloaded, iec_units=True)
+            expected = format_bytes(total, iec_units=True)
+            raise MegaError(f"MEGA file download failed ({reason}) after writing {written} of {expected}.") from None
         if not compare_digest(_xor(tag[:4], tag[4:8]) + _xor(tag[8:12], tag[12:]), key[24:]):
             raise MegaError("The MEGA file failed its integrity check.")
         return path
