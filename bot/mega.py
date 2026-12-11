@@ -9,10 +9,13 @@ import json
 import re
 import secrets
 import time
+from collections import deque
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from hmac import compare_digest
+from itertools import islice
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Iterator
 from urllib.parse import urlsplit
 
 from .progress import ProgressReporter, ProgressSnapshot
@@ -33,6 +36,8 @@ MEGA_HOSTS = {"mega.nz", "www.mega.nz", "mega.co.nz", "www.mega.co.nz"}
 HANDLE = re.compile(r"[A-Za-z0-9_-]{8}")
 CHUNK_STEP = 128 * 1024
 MAX_CHUNK_SIZE = 1024 * 1024
+DOWNLOAD_CONNECTIONS = 4
+SINGLE_STREAM_MAX_SIZE = 4 * 1024 * 1024
 QUOTA_ERROR = "MEGA's transfer quota was reached. Try again after it resets."
 
 
@@ -241,6 +246,57 @@ def _chunk_sizes(size: int) -> Iterator[int]:
         chunk_size = min(chunk_size + CHUNK_STEP, MAX_CHUNK_SIZE)
 
 
+@asynccontextmanager
+async def _open_download(session: aiohttp.ClientSession, url: str) -> AsyncIterator[aiohttp.ClientResponse]:
+    async with session.get(url) as response:
+        if response.status == 509:
+            raise MegaError(QUOTA_ERROR)
+        response.raise_for_status()
+        yield response
+
+
+async def _encrypted_chunks(session: aiohttp.ClientSession, url: str, total: int) -> AsyncIterator[bytes]:
+    """Fetch a bounded number of chunks and yield them in file order."""
+    sizes = _chunk_sizes(total)
+    if total <= SINGLE_STREAM_MAX_SIZE:
+        async with _open_download(session, url) as response:
+            for size in sizes:
+                yield await response.content.readexactly(size)
+        return
+
+    base_url = urlsplit(url)
+    base_path = base_url.path.rstrip("/")
+
+    async def fetch(start: int, size: int) -> bytes:
+        # MEGA expects inclusive byte offsets in the URL path.
+        path = f"{base_path}/{start}-{start + size - 1}"
+        async with _open_download(session, base_url._replace(path=path).geturl()) as response:
+            if response.content_length is not None and response.content_length != size:
+                raise MegaError("MEGA returned a download range with an unexpected size.")
+            return await response.content.readexactly(size)
+
+    def start_requests() -> Iterator[asyncio.Task[bytes]]:
+        offset = 0
+        for size in sizes:
+            yield asyncio.create_task(fetch(offset, size))
+            offset += size
+
+    requests = start_requests()
+    pending: deque[asyncio.Task[bytes]] = deque()
+    try:
+        pending.extend(islice(requests, DOWNLOAD_CONNECTIONS))
+        while pending:
+            chunk = await pending[0]
+            pending.popleft()
+            if (request := next(requests, None)) is not None:
+                pending.append(request)
+            yield chunk
+    finally:
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 def _filename(name: str, handle: str) -> str:
     name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", name).strip(" .")
     name = name.encode("utf-8", errors="replace")[:240].decode("utf-8", errors="ignore").rstrip(" .")
@@ -289,15 +345,14 @@ async def download_mega_file(
         started = time.monotonic()
 
         try:
-            async with session.get(url) as response:
-                if response.status == 509:
-                    raise MegaError(QUOTA_ERROR)
-                response.raise_for_status()
+            if cancel_event.is_set():
+                raise asyncio.CancelledError
+            async with aclosing(_encrypted_chunks(session, url, total)) as encrypted_chunks:
                 with path.open("xb") as output:
-                    for size in _chunk_sizes(total):
+                    async for encrypted in encrypted_chunks:
                         if cancel_event.is_set():
                             raise asyncio.CancelledError
-                        chunk = decryptor.decrypt(await response.content.readexactly(size))
+                        chunk = decryptor.decrypt(encrypted)
                         chunk_mac = AES.new(aes_key, AES.MODE_CBC, iv=nonce + nonce)
                         tag = file_mac.encrypt(chunk_mac.encrypt(chunk + bytes(-len(chunk) % 16))[-16:])
                         output.write(chunk)

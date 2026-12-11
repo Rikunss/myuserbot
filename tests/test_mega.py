@@ -7,12 +7,13 @@ import base64
 import json
 import tempfile
 import unittest
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import urlsplit
 
-from bot.mega import AES, MegaError, download_mega_file, list_mega_folder, parse_mega_share
+from bot.mega import AES, MegaError, MegaShare, _encrypted_chunks, download_mega_file, list_mega_folder, parse_mega_share
 
 
 def encode(data: bytes) -> str:
@@ -46,6 +47,32 @@ class MegaShareTests(unittest.TestCase):
             parse_mega_share("https://mega.nz/folder/Folder01")
         with self.assertRaisesRegex(MegaError, "invalid file or folder ID"):
             parse_mega_share(f"{FOLDER_URL}/file/bad")
+
+
+class MegaRangeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_quota_failure_closes_pending_requests(self) -> None:
+        all_started = asyncio.Event()
+        active = set()
+
+        @asynccontextmanager
+        async def get(url: str):
+            active.add(url)
+            if len(active) == 4:
+                all_started.set()
+            try:
+                await all_started.wait()
+                if "/0-" in url:
+                    yield SimpleNamespace(status=509)
+                else:
+                    await asyncio.Future()
+            finally:
+                active.remove(url)
+
+        session = SimpleNamespace(get=get)
+        async with aclosing(_encrypted_chunks(session, "https://download.example.test/id", 8 * 1024 * 1024)) as chunks:
+            with self.assertRaisesRegex(MegaError, "transfer quota"):
+                await asyncio.wait_for(anext(chunks), timeout=5)
+            self.assertFalse(active)
 
 
 @unittest.skipUnless(AES is not None, "PyCryptodome is optional for MEGA downloads")
@@ -84,8 +111,7 @@ class MegaDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.await_args.args[1], {"a": "f", "c": 1, "r": 1})
         self.assertEqual(api.await_args.kwargs, {"folder": "Folder01"})
 
-    async def test_stream_decrypts_two_chunks_and_rejects_corrupted_data(self) -> None:
-        chunks = [b"x" * 131072, b"Last block with partial bytes"]
+    def encrypted_file(self, chunks: list[bytes]) -> tuple[MegaShare, dict, bytes]:
         plaintext = b"".join(chunks)
         file_key = bytes(range(16))
         nonce = b"testiv01"
@@ -102,10 +128,14 @@ class MegaDownloadTests(unittest.IsolatedAsyncioTestCase):
                 block_tag = cipher.encrypt(xor(block_tag, padded[offset:offset + 16]))
             tag = cipher.encrypt(xor(tag, block_tag))
         suffix = nonce + xor(tag[:4], tag[4:8]) + xor(tag[8:12], tag[12:])
-        key = encode(xor(file_key, suffix) + suffix)
-        share = parse_mega_share(f"https://mega.nz/file/File0001#{key}")
+        share = MegaShare("file", "File0001", xor(file_key, suffix) + suffix)
         encrypted = AES.new(file_key, AES.MODE_CTR, nonce=nonce).encrypt(plaintext)
         meta = {"at": self.attributes("clip.mp4", file_key), "g": "https://download.example.test/id", "s": len(plaintext)}
+        return share, meta, encrypted
+
+    async def test_stream_decrypts_two_chunks_and_rejects_corrupted_data(self) -> None:
+        chunks = [b"x" * 131072, b"Last block with partial bytes"]
+        share, meta, encrypted = self.encrypted_file(chunks)
 
         for corrupt in (False, True):
             with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as tmp:
@@ -135,6 +165,61 @@ class MegaDownloadTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         path = await download_mega_file(share, Path(tmp), reporter, asyncio.Event())
                         self.assertEqual(path.name, "clip.mp4")
-                        self.assertEqual(path.read_bytes(), plaintext)
+                        self.assertEqual(path.read_bytes(), b"".join(chunks))
                         self.assertEqual(reporter.update.await_count, 2)
                 self.assertEqual(api.await_args.args[1], {"a": "g", "g": 1, "ssl": 2, "p": "File0001"})
+
+    async def test_parallel_download_verifies_chunks_received_out_of_order(self) -> None:
+        sizes = [16, 32, 48, 64, 64, 64, 64, 5]
+        plaintext = [bytes([index]) * size for index, size in enumerate(sizes)]
+        share, meta, encrypted = self.encrypted_file(plaintext)
+        meta["g"] += "?ticket=example"
+        initial_requests_started = asyncio.Event()
+        second_request_finished = asyncio.Event()
+        ranges = []
+        active = 0
+        peak = 0
+
+        @asynccontextmanager
+        async def get(url: str):
+            nonlocal active, peak
+            parts = urlsplit(url)
+            self.assertEqual(parts.query, "ticket=example")
+            start, end = map(int, parts.path.removeprefix("/id/").split("-"))
+            ranges.append((start, end))
+            active += 1
+            peak = max(peak, active)
+            if active == 4:
+                initial_requests_started.set()
+            try:
+                await initial_requests_started.wait()
+                if start == 0:
+                    await second_request_finished.wait()
+                yield SimpleNamespace(
+                    status=200, content_length=end - start + 1, raise_for_status=Mock(),
+                    content=SimpleNamespace(readexactly=AsyncMock(return_value=encrypted[start:end + 1])),
+                )
+                if start == 16:
+                    second_request_finished.set()
+            finally:
+                active -= 1
+
+        @asynccontextmanager
+        async def session():
+            yield SimpleNamespace(get=get)
+
+        reporter = SimpleNamespace(update=AsyncMock())
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.multiple("bot.mega", CHUNK_STEP=16, MAX_CHUNK_SIZE=64, SINGLE_STREAM_MAX_SIZE=256),
+            patch("bot.mega._session", session),
+            patch("bot.mega._api", return_value=meta),
+        ):
+            path = await asyncio.wait_for(download_mega_file(share, Path(tmp), reporter, asyncio.Event()), timeout=5)
+            self.assertEqual(path.read_bytes(), b"".join(plaintext))
+
+        self.assertEqual(peak, 4)
+        self.assertEqual(active, 0)
+        self.assertCountEqual(
+            ranges, [(0, 15), (16, 47), (48, 95), (96, 159), (160, 223), (224, 287), (288, 351), (352, 356)],
+        )
