@@ -1085,17 +1085,66 @@ async def handle_batch(event: Any, args: str, ctx: AppContext) -> int | None:
     return queued
 
 
+HEADER_NAME_PATTERN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+FORBIDDEN_HEADERS = {"host", "content-length", "transfer-encoding", "connection"}
+COOKIE_ERROR = 'Set `--cookie` to a value like `"name=value; other=value"`.'
+HEADER_ERROR = 'Set `--header` to a value like `"Name: Value"`.'
+
+
+def _parse_cookie_option(raw: str) -> str:
+    value = raw.strip()
+    if (
+        not value or len(value) > 4096 or "=" not in value
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        raise ValueError(COOKIE_ERROR)
+    return value
+
+
+def _parse_header_option(raw: str) -> tuple[str, str]:
+    name, separator, value = raw.partition(":")
+    name, value = name.strip(), value.strip()
+    if (
+        not separator or HEADER_NAME_PATTERN.fullmatch(name) is None or not value
+        or len(value) > 2048
+        or any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in value)
+    ):
+        raise ValueError(HEADER_ERROR)
+    if name.lower() in FORBIDDEN_HEADERS:
+        raise ValueError(f"The `{name}` header cannot be changed.")
+    return name, value
+
+
 def _parse_link_args(
     args: str, default_ttl_hours: float,
-) -> tuple[str, float, str | None, bool, int | None]:
+) -> tuple[str, float, str | None, bool, int | None, dict[str, str]]:
     """Parse trailing options while preserving quoted filenames."""
     source = args.strip()
     share = False
     ttl_hours = default_ttl_hours
     ttl_arg: str | None = None
     max_downloads: int | None = None
+    extra_headers: dict[str, str] = {}
     ttl_error = "TTL must be a positive duration such as `30m`, `2h`, or `1d`."
     while True:
+        cookie_match = re.search(r'''(?:^|\s)--cookie(?:\s+(?:"([^"]*)"|'([^']*)'|(\S+)))?$''', source)
+        if cookie_match is not None:
+            raw_cookie = next((group for group in cookie_match.groups() if group is not None), "")
+            cookie_value = _parse_cookie_option(raw_cookie)
+            if any(name.lower() == "cookie" for name in extra_headers):
+                raise ValueError("Use `--cookie` or a `Cookie` header once, not both.")
+            extra_headers["Cookie"] = cookie_value
+            source = source[: cookie_match.start()].rstrip()
+            continue
+        header_match = re.search(r'''(?:^|\s)--header(?:\s+(?:"([^"]+)"|'([^']+)'|(\S+)))?$''', source)
+        if header_match is not None:
+            raw_header = next((group for group in header_match.groups() if group is not None), "")
+            header_name, header_value = _parse_header_option(raw_header)
+            if any(name.lower() == header_name.lower() for name in extra_headers):
+                raise ValueError(f"Header `{header_name}` is set more than once.")
+            extra_headers[header_name] = header_value
+            source = source[: header_match.start()].rstrip()
+            continue
         share_match = re.search(r"(?:^|\s)--share$", source)
         if share_match is not None:
             share = True
@@ -1133,7 +1182,7 @@ def _parse_link_args(
         break
     if len(source) >= 2 and source[0] in "\"'" and source[-1] == source[0]:
         source = source[1:-1]
-    return source, ttl_hours, ttl_arg, share, max_downloads
+    return source, ttl_hours, ttl_arg, share, max_downloads, extra_headers
 
 
 def _format_links_reply(
@@ -1210,11 +1259,13 @@ async def handle_link(
 
     usage = (
         f"Use `{ctx.config.cmd_prefix}link <url|filename> [--ttl 2h] [--share] [--once|--max N]` "
-        "or reply to a `.torrent` file."
+        f"[--cookie \"name=value\"] [--header \"Name: Value\"] or reply to a `.torrent` file."
     )
     args, mode = parse_download_mode(args)
     try:
-        raw, ttl_hours, ttl_arg, share, max_downloads = _parse_link_args(args, ctx.fileserver.ttl_hours)
+        raw, ttl_hours, ttl_arg, share, max_downloads, extra_headers = _parse_link_args(
+            args, ctx.fileserver.ttl_hours,
+        )
     except ValueError as exc:
         await safe_edit(event, str(exc))
         return
@@ -1298,7 +1349,10 @@ async def handle_link(
         try:
             if not is_html_page(output.path):
                 return True
-            source = await resolve_http_source(raw)
+            source = await (
+                resolve_http_source(raw, headers=extra_headers) if extra_headers
+                else resolve_http_source(raw)
+            )
             return source.url == raw and source.attachment
         except (OSError, LinkSourceError):
             return False
@@ -1313,7 +1367,10 @@ async def handle_link(
         source = LinkSource(raw, media=use_ytdlp)
         if check_download_page:
             await reporter.update(ProgressSnapshot(stage="checking download URL", filename="Link"))
-            source = await resolve_http_source(raw)
+            source = await (
+                resolve_http_source(raw, headers=extra_headers) if extra_headers
+                else resolve_http_source(raw)
+            )
 
         use_task_folder = not use_ytdlp and (fresh or source.media or source.url != raw)
         download_dir = (
@@ -1333,6 +1390,7 @@ async def handle_link(
                     cancel_event=task.cancel_event,
                     register_cancel_hook=task.cancel_hooks.append,
                     referer=source.referer,
+                    **({"headers": extra_headers} if extra_headers else {}),
                 )
             except (OSError, YtdlError) as exc:
                 if use_ytdlp:
@@ -1351,6 +1409,7 @@ async def handle_link(
                 register_cancel_hook=task.cancel_hooks.append,
                 track_path=lambda p: ctx.queue.track_partial_path(task, p),
                 referer=source.referer,
+                **({"headers": extra_headers} if extra_headers else {}),
             )
         if use_task_folder and not out_path.resolve(strict=True).is_relative_to(download_dir):
             raise ValueError("The new download is outside its task folder.")

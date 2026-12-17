@@ -71,7 +71,7 @@ For magnets with text controls, use `.files <id> [folder <number>] [page]` to br
 
 To delete several downloads, open `.menu` → **Files** → **Select multiple**. Mark files or folders across pages, then choose **Delete selected** and confirm.
 
-For an HTTP download page, `.link` checks public file links and embedded media, then tries yt-dlp if the page offers no usable file link. It prefers marked download links when several files are available. For a page that requires browser interaction, supply a direct file URL or link to a file already in `DOWNLOAD_DIR`.
+For an HTTP download page, `.link` checks public file links, embedded media, JSON-LD data, and inline script URLs, then tries yt-dlp if the page offers no usable file link. It prefers marked download links when several files are available. Google Drive, Dropbox, GitHub blob/raw, and Pixeldrain links are converted to direct file URLs first. If the server returns an HTML page instead of a file, the page is not saved; the task fails with a clear message. Add `--cookie "name=value; other=value"` or `--header "Name: Value"` when a download needs a session cookie, user agent, or other header. For a page that requires browser interaction, supply a direct file URL or link to a file already in `DOWNLOAD_DIR`.
 
 ### Activity log
 

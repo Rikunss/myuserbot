@@ -250,10 +250,10 @@ async def open_download_menu(origin: Any, ctx: AppContext, cmd: str, args: str) 
     if cmd != "link" or ctx.fileserver is None:
         return False
     try:
-        source, _, ttl, share, max_downloads = _parse_link_args(args, ctx.fileserver.ttl_hours)
+        source, _, ttl, share, max_downloads, extra_headers = _parse_link_args(args, ctx.fileserver.ttl_hours)
     except ValueError:
         return False
-    if ttl is not None or share or max_downloads is not None:
+    if ttl is not None or share or max_downloads is not None or extra_headers:
         return False
     if _is_remote_source(source):
         if ctx.queue is None or any(character.isspace() for character in source):

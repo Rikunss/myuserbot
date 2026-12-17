@@ -135,6 +135,13 @@ async def inspect_metadata(
         return await _inspect_metadata(url, timeout, cookie_args)
 
 
+def _header_args(headers: dict[str, str] | None) -> list[str]:
+    args: list[str] = []
+    for name, value in (headers or {}).items():
+        args.extend(["--add-header", f"{name}: {value}"])
+    return args
+
+
 async def _inspect_metadata(
     url: str,
     timeout: float,
@@ -142,12 +149,14 @@ async def _inspect_metadata(
     register_cancel_hook: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
     *,
     referer: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> dict:
     base = build_ytdlp_base_cmd()
     cmd = [
         *base,
         *cookie_args,
         *(["--referer", referer] if referer else []),
+        *_header_args(headers),
         "--flat-playlist",
         "--dump-single-json",
         "--simulate",
@@ -316,6 +325,7 @@ async def download_media(
     cancel_event: asyncio.Event | None = None,
     register_cancel_hook: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
     referer: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> Path:
     """Download video or audio with yt-dlp, with progress reporting and cancellation."""
     if is_explicit_playlist_url(url):
@@ -359,14 +369,17 @@ async def download_media(
         )
 
     with _youtube_cookie_args(url, cookies_file, temp_root=temp_dir) as cookie_args:
-        meta = await _inspect_metadata(url, 30.0, cookie_args, register_cancel_hook, referer=referer)
+        meta = await _inspect_metadata(
+            url, 30.0, cookie_args, register_cancel_hook, referer=referer, headers=headers,
+        )
         title_hint = str(meta.get("title") or "media")
 
         download_dir.mkdir(parents=True, exist_ok=True)
         temp_dir.mkdir(parents=True, exist_ok=True)
 
         proc = await asyncio.create_subprocess_exec(
-            *build_ytdlp_base_cmd(), *cookie_args, *(["--referer", referer] if referer else []), *options, "--", url,
+            *build_ytdlp_base_cmd(), *cookie_args, *(["--referer", referer] if referer else []),
+            *_header_args(headers), *options, "--", url,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )

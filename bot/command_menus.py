@@ -877,7 +877,7 @@ async def _create_local_link(click: MenuClick, *, path: Path, ttl: str | None, b
     await click.show(MenuPage("Creating the direct link..."))
     fileserver = click.ctx.fileserver
     assert fileserver is not None
-    _, ttl_hours, _, _, _ = _parse_link_args(f"--ttl {ttl}" if ttl else "", fileserver.ttl_hours)
+    _, ttl_hours, _, _, _, _ = _parse_link_args(f"--ttl {ttl}" if ttl else "", fileserver.ttl_hours)
     try:
         root = click.ctx.config.download_dir.resolve()
         if _get_file(click.ctx, str(path.relative_to(root))) != path:

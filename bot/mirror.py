@@ -152,7 +152,8 @@ class Aria2Client:
         return False
 
     async def add_uri(
-        self, uri: str, download_dir: Path, *, pause_metadata: bool = False, referer: str | None = None,
+        self, uri: str, download_dir: Path, *, pause_metadata: bool = False,
+        referer: str | None = None, headers: dict[str, str] | None = None,
     ) -> str:
         """Add a direct link or magnet link to aria2."""
         options = {
@@ -164,6 +165,8 @@ class Aria2Client:
             options["pause-metadata"] = "true"
         if referer is not None:
             options["referer"] = referer
+        if headers:
+            options["header"] = [f"{name}: {value}" for name, value in headers.items()]
         gid = await self.rpc_call("aria2.addUri", [[uri], options])
         return str(gid)
 
@@ -293,6 +296,7 @@ async def download_via_aria2(
     track_path: Callable[[Path], None] | None = None,
     choose_files: Callable[[list[TorrentFile]], Awaitable[set[int]]] | None = None,
     referer: str | None = None,
+    headers: dict[str, str] | None = None,
     poll_interval: float = 1.5,
 ) -> Path:
     """Run a mirror download through aria2 RPC until it completes or is cancelled."""
@@ -303,11 +307,17 @@ async def download_via_aria2(
     if torrent_bytes is not None:
         gid = await client.add_torrent(torrent_bytes, download_dir)
     elif uri and choose_files is not None:
-        gid = await client.add_uri(uri, download_dir, pause_metadata=True)
-    elif uri and referer is not None:
-        gid = await client.add_uri(uri, download_dir, referer=referer)
+        options: dict[str, Any] = {"pause_metadata": True}
+        if headers:
+            options["headers"] = headers
+        gid = await client.add_uri(uri, download_dir, **options)
     elif uri:
-        gid = await client.add_uri(uri, download_dir)
+        options = {}
+        if referer is not None:
+            options["referer"] = referer
+        if headers:
+            options["headers"] = headers
+        gid = await client.add_uri(uri, download_dir, **options) if options else await client.add_uri(uri, download_dir)
     else:
         raise Aria2Error("Specify a source for the mirror download.")
 

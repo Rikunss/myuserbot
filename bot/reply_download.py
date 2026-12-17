@@ -186,8 +186,10 @@ async def _queue_attachment(
             await safe_edit(event, "The file server is unavailable.")
             return None
         try:
-            source, ttl_hours, _, share, max_downloads = _parse_link_args(options, ctx.fileserver.ttl_hours)
-            if source or max_downloads is not None:
+            source, ttl_hours, _, share, max_downloads, extra_headers = _parse_link_args(
+                options, ctx.fileserver.ttl_hours,
+            )
+            if source or max_downloads is not None or extra_headers:
                 raise ValueError("Use `--ttl` and `--share` for attachment links.")
         except ValueError as exc:
             await safe_edit(event, str(exc))
