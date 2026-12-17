@@ -46,6 +46,24 @@ def is_youtube_url(url: str) -> bool:
     )
 
 
+# Media sites where yt-dlp reads the page and aria2 would only save HTML.
+YTDLP_SITE_HOSTS = ("vimeo.com", "tiktok.com", "x.com", "twitter.com", "instagram.com")
+
+
+def is_ytdlp_url(url: str) -> bool:
+    """Check whether a URL belongs to YouTube or another yt-dlp media site."""
+    if is_youtube_url(url):
+        return True
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").rstrip(".").lower()
+    return parsed.scheme in {"http", "https"} and any(
+        host == site or host.endswith(f".{site}") for site in YTDLP_SITE_HOSTS
+    )
+
+
 def is_explicit_playlist_url(url: str) -> bool:
     """Detect unsupported YouTube playlist and channel URLs."""
     if not is_youtube_url(url):
@@ -198,6 +216,59 @@ def available_video_heights(metadata: dict) -> list[int]:
         and entry["height"] > 0
     }
     return sorted(heights)
+
+
+async def search_youtube(query: str, *, limit: int = 5, timeout: float = 20.0) -> list[dict]:
+    """Search YouTube with yt-dlp and return basic video entries without downloading."""
+    query = query.strip()
+    if not query:
+        return []
+    count = max(1, min(10, limit))
+    cmd = [
+        *build_ytdlp_base_cmd(),
+        "--flat-playlist",
+        "--dump-single-json",
+        "--simulate",
+        "--no-warnings",
+        "--",
+        f"ytsearch{count}:{query}",
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    output = asyncio.create_task(proc.communicate())
+    try:
+        stdout, _ = await asyncio.wait_for(asyncio.shield(output), timeout=timeout)
+    except asyncio.TimeoutError:
+        await _terminate_process(proc)
+        await asyncio.gather(output, return_exceptions=True)
+        return []
+    await asyncio.gather(output, return_exceptions=True)
+    if proc.returncode != 0 or not stdout:
+        return []
+    try:
+        data = json.loads(stdout.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return []
+    entries = data.get("entries") if isinstance(data, dict) else None
+    results: list[dict] = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        video_id = entry.get("id")
+        title = str(entry.get("title") or "").strip()
+        if not isinstance(video_id, str) or not video_id or not title:
+            continue
+        results.append({
+            "title": title,
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+            "duration": entry.get("duration"),
+        })
+        if len(results) >= count:
+            break
+    return results
 
 
 def _parse_float_field(val: str) -> float | None:

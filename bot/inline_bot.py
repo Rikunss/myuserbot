@@ -7,12 +7,14 @@ import logging
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
+from .inline_search import handle_file_query, handle_yt_query
 from .magnet_menu import handle_magnet_button, handle_magnet_query
 
 if TYPE_CHECKING:
     from .handlers import AppContext
 
 logger = logging.getLogger("userbot.inline_bot")
+INLINE_QUERY_PATTERN = r"^(?:magnet:([0-9a-f]+)|menu:[0-9a-f]{16}|info[ \t]+\S+[ \t]*|file[ \t]+.+|yt[ \t]+.+)$"
 
 
 async def send_inline_menu(
@@ -68,7 +70,7 @@ async def start_inline_bot(ctx: AppContext) -> None:
                 await asyncio.wait_for(bot.disconnect(), timeout=5)
         return
 
-    @bot.on(events.InlineQuery(pattern=r"^(?:magnet:([0-9a-f]+)|menu:[0-9a-f]{16}|info[ \t]+\S+[ \t]*)$"))
+    @bot.on(events.InlineQuery(pattern=INLINE_QUERY_PATTERN))
     async def on_query(event: Any) -> None:
         try:
             query = event.pattern_match.group(0)
@@ -76,6 +78,10 @@ async def start_inline_bot(ctx: AppContext) -> None:
                 await handle_menu_query(event, ctx, query.removeprefix("menu:"))
             elif query.startswith("info"):
                 await handle_info_query(event, ctx, query.split(maxsplit=1)[1].strip())
+            elif query.startswith("file"):
+                await handle_file_query(event, ctx, query.split(maxsplit=1)[1].strip())
+            elif query.startswith("yt"):
+                await handle_yt_query(event, ctx, query.split(maxsplit=1)[1].strip())
             else:
                 await handle_magnet_query(event, ctx)
         except Exception as exc:

@@ -53,6 +53,7 @@ class TaskRecord:
     asyncio_task: asyncio.Task[Any] | None = None
     download_format: str | None = None
     download_output: str | None = None
+    batch_label: str | None = None
     on_finish: FinishCallback | None = None
     scope: TaskScope | None = None
 
@@ -80,6 +81,21 @@ class TaskQueue:
         self._tasks: dict[str, TaskRecord] = {}
         self._workers: list[asyncio.Task[None]] = []
         self._started = False
+        self._pause_event = asyncio.Event()
+        self._pause_event.set()
+
+    @property
+    def paused(self) -> bool:
+        """Check whether workers are paused and no new task starts."""
+        return not self._pause_event.is_set()
+
+    def pause(self) -> None:
+        """Stop workers from taking new tasks. Running tasks continue."""
+        self._pause_event.clear()
+
+    def resume(self) -> None:
+        """Let workers take queued tasks again."""
+        self._pause_event.set()
 
     @contextlib.contextmanager
     def _connect(self):
@@ -263,7 +279,7 @@ class TaskQueue:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, kind, source, status, error, retry_cmd, created_at, updated_at
+                SELECT id, kind, source, status, error, retry_cmd, download_output, created_at, updated_at
                 FROM tasks
                 ORDER BY created_at DESC, updated_at DESC
                 LIMIT ?
@@ -278,7 +294,7 @@ class TaskQueue:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT id, kind, source, status, error, retry_cmd, created_at, updated_at
+                SELECT id, kind, source, status, error, retry_cmd, download_output, created_at, updated_at
                 FROM tasks WHERE id = ?
                 """,
                 (task_id.strip().lower(),),
@@ -410,6 +426,7 @@ class TaskQueue:
         on_finish: FinishCallback | None = None,
         retry_cmd: str | None = None,
         download_format: str | None = None,
+        batch_label: str | None = None,
         scope: TaskScope | None = None,
     ) -> TaskRecord:
         """Queue a new task and return its TaskRecord."""
@@ -426,6 +443,7 @@ class TaskQueue:
             source=source,
             retry_cmd=retry_cmd,
             download_format=download_format,
+            batch_label=batch_label,
             on_finish=on_finish,
             scope=scope,
             status="queued",
@@ -443,6 +461,7 @@ class TaskQueue:
 
     async def _worker_loop(self, worker_idx: int) -> None:
         while True:
+            await self._pause_event.wait()
             task, runner = await self._queue.get()
             try:
                 if task.cancel_event.is_set() or task.status == "cancelled":
@@ -515,7 +534,7 @@ class TaskQueue:
         blocks: list[str] = [f"**Tasks ({len(active)})**"]
         for task in active:
             if task.snapshot is not None:
-                blocks.append(format_progress_message(task.id, task.snapshot))
+                blocks.append(format_progress_message(task.id, task.snapshot, batch=task.batch_label))
             else:
                 blocks.append(f"**Task `{task.id}`** — `{task.status}` (`{task.source[:50]}`)")
         return "\n\n".join(blocks)

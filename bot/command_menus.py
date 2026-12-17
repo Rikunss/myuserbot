@@ -13,6 +13,7 @@ from typing import Any, Callable, TypeVar
 from urllib.parse import quote
 
 from .auth import GRANTABLE_COMMANDS
+from .download_tasks import DownloadOutput, _resolve
 from .fileserver import LinkEntry
 from .handlers import (
     FILE_PAGE_SIZE,
@@ -31,6 +32,7 @@ from .handlers import (
     handle_restart,
     handle_retry,
     handle_speedtest,
+    handle_upload,
     help_sections,
     parse_links_page,
     parse_listing_args,
@@ -46,9 +48,20 @@ from .inline_menu import (
     is_owner_chat,
     open_inline_menu,
     schedule_menu_expiry,
+    schedule_menu_refresh,
 )
+from .media import is_video_file, probe_video
 from .profile import telegram_user_names
-from .storage import delete_download, format_bytes, format_duration, list_downloads, resolve_safe_download_path
+from .progress import _render_bar
+from .storage import (
+    delete_download,
+    format_bytes,
+    format_duration,
+    get_entry_size,
+    get_storage_info,
+    list_downloads,
+    resolve_safe_download_path,
+)
 
 logger = logging.getLogger("userbot.command_menus")
 ACCESS_PAGE_SIZE = 10
@@ -78,17 +91,62 @@ def _confirmation(text: str, label: str, action: MenuAction, back: MenuAction) -
     return MenuPage(text, [[("Back", back), (label, action)]])
 
 
-def _dashboard_page() -> MenuPage:
-    return MenuPage("**Userbot menu**", [
+def _queue_line(ctx: AppContext) -> str:
+    if ctx.queue is None:
+        return "• Queue: `unavailable`"
+    active = ctx.queue.get_active_tasks()
+    queued = sum(1 for task in active if task.status == "queued")
+    state = "paused" if ctx.queue.paused else "running"
+    return f"• Tasks: `{len(active) - queued}` active · `{queued}` queued | Queue: `{state}`"
+
+
+def _storage_line(ctx: AppContext) -> str | None:
+    info = get_storage_info(ctx.config.download_dir)
+    if info is None or info.total <= 0:
+        return None
+    filled = max(0, min(10, int(round((info.used / info.total) * 10))))
+    percent = (info.used / info.total) * 100.0
+    bar = "█" * filled + "░" * (10 - filled)
+    return f"• Storage: `[{bar}] {percent:.0f}%` used · `{format_bytes(info.free)}` free"
+
+
+def _queue_toggle_label(ctx: AppContext) -> str:
+    return "Resume queue" if ctx.queue is not None and ctx.queue.paused else "Pause queue"
+
+
+def _dashboard_page(ctx: AppContext) -> MenuPage:
+    lines = ["**Userbot menu**", _queue_line(ctx)]
+    storage = _storage_line(ctx)
+    if storage is not None:
+        lines.append(storage)
+    return MenuPage("\n".join(lines), [
         [("Tasks", show_tasks), ("Files", _show_files)],
         [("Links", _show_links), ("System", _show_system)],
         [("Access", _show_access), ("Help", _show_help)],
+        [(_queue_toggle_label(ctx), _toggle_queue)],
     ])
 
 
+async def _toggle_queue(click: MenuClick) -> None:
+    queue = click.ctx.queue
+    if queue is not None:
+        if queue.paused:
+            queue.resume()
+        else:
+            queue.pause()
+    await click.show(_dashboard_page(click.ctx))
+
+
+async def _refresh_dashboard(click: MenuClick) -> None:
+    await click.show(_dashboard_page(click.ctx))
+
+
 async def show_dashboard(click: MenuClick) -> None:
-    await click.show(_dashboard_page())
+    await click.show(_dashboard_page(click.ctx))
     click.menu.expire_on_idle = True
+    queue = click.ctx.queue
+    if queue is not None and queue.get_active_tasks():
+        schedule_menu_refresh(click.ctx, click.menu_id, click.menu, _refresh_dashboard)
 
 
 async def _show_help(click: MenuClick) -> None:
@@ -106,7 +164,10 @@ async def _show_help_category(click: MenuClick, *, category: str) -> None:
 
 
 async def handle_dashboard(origin: Any, ctx: AppContext) -> None:
-    if await open_inline_menu(origin, ctx, _dashboard_page(), expire_on_idle=True):
+    menu = await open_inline_menu(origin, ctx, _dashboard_page(ctx), expire_on_idle=True)
+    if menu is not None:
+        if ctx.queue is not None and ctx.queue.get_active_tasks():
+            schedule_menu_refresh(ctx, menu.menu_id, menu, _refresh_dashboard)
         return
     message = await command_feedback(origin, ctx, build_help_text(ctx.config.cmd_prefix))
     schedule_menu_expiry(ctx, message)
@@ -226,6 +287,32 @@ async def _revoke_access(click: MenuClick, *, user_id: int, name: str, page: int
     await _show_access_user(click, user_id=user_id, name=name, page=page, notice=notice)
 
 
+def _saved_output(ctx: AppContext, record: dict[str, Any] | None) -> DownloadOutput | None:
+    data = record.get("download_output") if record is not None else None
+    if not data:
+        return None
+    try:
+        return _resolve(data, ctx.config.download_dir)
+    except (OSError, ValueError):
+        return None
+
+
+def _task_history_buttons(
+    ctx: AppContext, record: dict[str, Any], *, page: int, limit: int,
+) -> list[list[MenuButton]]:
+    task_id = record["id"]
+    flat: list[MenuButton] = []
+    if record["status"] in RETRYABLE_STATUSES and record["retry_cmd"]:
+        flat.append((f"Retry {task_id}", partial(_retry_task, task_id=task_id, page=page, limit=limit)))
+    if record["status"] == "failed" and record.get("error"):
+        flat.append((f"Error {task_id}", partial(_show_task_error, task_id=task_id, page=page, limit=limit)))
+    if _saved_output(ctx, record) is not None:
+        flat.append((f"Upload {task_id}", partial(_task_upload_again, task_id=task_id, page=page, limit=limit)))
+        if ctx.fileserver is not None:
+            flat.append((f"Link {task_id}", partial(_task_new_link, task_id=task_id, page=page, limit=limit)))
+    return [flat[start : start + 2] for start in range(0, len(flat), 2)]
+
+
 def _task_page(
     ctx: AppContext, origin: Any, *, history: bool, page: int, limit: int, notice: str = "",
 ) -> MenuPage:
@@ -235,7 +322,7 @@ def _task_page(
     lines = [f"**{heading}**"]
     if notice:
         lines.append(notice)
-    rows = []
+    rows: list[list[MenuButton]] = []
     if history:
         records, page, pages = _page(ctx.queue.list_history(limit), page, TASK_PAGE_SIZE)
         if not records:
@@ -248,10 +335,11 @@ def _task_page(
                 lines.append(f"  `{display_name(record['source'], 60)}`")
                 if record["status"] == "failed" and record["error"]:
                     lines.append(f"  `{display_name(record['error'], 80)}`")
-            if record["status"] in RETRYABLE_STATUSES and record["retry_cmd"]:
-                rows.append([(f"Retry {task_id}", partial(_retry_task, task_id=task_id, page=page, limit=limit))])
+            rows.extend(_task_history_buttons(ctx, record, page=page, limit=limit))
     else:
         tasks, page, pages = _page(ctx.queue.get_active_tasks(), page, TASK_PAGE_SIZE)
+        if ctx.queue.paused:
+            lines.append("Queue is paused. New tasks wait until you resume.")
         if not tasks:
             lines.append("There are no running or queued tasks.")
         for task in tasks:
@@ -259,7 +347,10 @@ def _task_page(
             if task.snapshot is not None and task.snapshot.total > 0:
                 detail = f"{task.snapshot.stage} · {task.snapshot.percent:.1f}%"
             lines.append(f"• `{task.id}` — {task.kind} · {detail}")
-            rows.append([(f"Cancel {task.id}", partial(_confirm_cancel, task_id=task.id, page=page))])
+            rows.append([
+                (f"Details {task.id}", partial(show_task, task_id=task.id)),
+                (f"Cancel {task.id}", partial(_confirm_cancel, task_id=task.id, page=page)),
+            ])
     if pages > 1:
         lines.append(f"Page {page}/{pages}")
     rows.append(_navigation(page, page < pages, lambda number: partial(
@@ -267,15 +358,36 @@ def _task_page(
     )))
     rows.append([
         ("Active tasks" if history else "History", partial(show_tasks, history=not history, limit=limit)),
-        ("Menu", show_dashboard),
+        (_queue_toggle_label(ctx), partial(_toggle_queue_tasks, page=page, limit=limit)),
     ])
+    rows.append([("Menu", show_dashboard)])
     return MenuPage("\n".join(lines), rows)
+
+
+async def _refresh_tasks_page(click: MenuClick, *, page: int, limit: int) -> None:
+    await click.show(_task_page(click.ctx, click.origin, history=False, page=page, limit=limit))
+
+
+async def _toggle_queue_tasks(click: MenuClick, *, page: int, limit: int) -> None:
+    queue = click.ctx.queue
+    if queue is None:
+        notice = ""
+    elif queue.paused:
+        queue.resume()
+        notice = "Queue resumed."
+    else:
+        queue.pause()
+        notice = "Queue paused. New tasks wait until you resume."
+    await show_tasks(click, history=False, page=page, limit=limit, notice=notice)
 
 
 async def show_tasks(
     click: MenuClick, *, history: bool = False, page: int = 1, limit: int = 50, notice: str = "",
 ) -> None:
     await click.show(_task_page(click.ctx, click.origin, history=history, page=page, limit=limit, notice=notice))
+    queue = click.ctx.queue
+    if not history and queue is not None and queue.get_active_tasks():
+        schedule_menu_refresh(click.ctx, click.menu_id, click.menu, partial(_refresh_tasks_page, page=page, limit=limit))
 
 
 async def open_tasks_menu(
@@ -283,31 +395,60 @@ async def open_tasks_menu(
 ) -> bool:
     if ctx.queue is None:
         return False
-    page = _task_page(ctx, origin, history=history, page=1, limit=limit)
-    return await open_inline_menu(origin, ctx, page, replace_command=replace_command) is not None
+    view = _task_page(ctx, origin, history=history, page=1, limit=limit)
+    menu = await open_inline_menu(origin, ctx, view, replace_command=replace_command)
+    if menu is None:
+        return False
+    if not history and ctx.queue.get_active_tasks():
+        schedule_menu_refresh(ctx, menu.menu_id, menu, partial(_refresh_tasks_page, page=1, limit=limit))
+    return True
 
 
-def _task_details(ctx: AppContext, origin: Any, task_id: str) -> MenuPage:
-    rows = [[("All tasks", show_tasks), ("Menu", show_dashboard)]]
+def _task_details(ctx: AppContext, origin: Any, task_id: str, notice: str = "") -> MenuPage:
+    footer = [[("All tasks", show_tasks), ("Menu", show_dashboard)]]
     queue = ctx.queue
     record = queue.get_task_row(task_id) if queue is not None else None
     if record is None or queue is None:
-        return MenuPage(f"Task `{task_id}` was not found.", rows)
+        return MenuPage(f"Task `{task_id}` was not found.", footer)
 
     lines = [f"**Task `{task_id}`**", f"{record['kind']} · {record['status']}"]
-    buttons = [("Refresh", partial(show_task, task_id=task_id))]
+    if notice:
+        lines.append(notice)
+    buttons: list[MenuButton] = [("Refresh", partial(show_task, task_id=task_id))]
     active = next((task for task in queue.get_active_tasks() if task.id == task_id), None)
     if active is not None:
-        if active.snapshot is not None and active.snapshot.total > 0:
-            lines.append(f"{active.snapshot.stage} · {active.snapshot.percent:.1f}%")
+        snap = active.snapshot
+        if snap is not None:
+            if snap.total > 0:
+                speed = f"{format_bytes(snap.speed, iec_units=True)}/s" if snap.speed > 0 else "-"
+                eta = format_duration(snap.eta) if snap.eta is not None and snap.eta >= 0 else "-"
+                lines.append(f"{snap.stage}")
+                lines.append(f"`{_render_bar(snap.percent)} {snap.percent:.1f}%`")
+                lines.append(
+                    f"`{format_bytes(snap.downloaded, iec_units=True)} / {format_bytes(snap.total, iec_units=True)}`"
+                    f" · `{speed}` · ETA `{eta}`"
+                )
+                if snap.filename:
+                    lines.append(f"`{display_name(snap.filename)}`")
+            else:
+                lines.append(f"{snap.stage}")
         buttons.append(("Cancel", partial(_confirm_cancel, task_id=task_id, page=1)))
+        buttons.append((_queue_toggle_label(ctx), partial(_toggle_queue_task, task_id=task_id)))
         if task_id in ctx.magnet_selections:
             buttons.append(("Choose magnet files", partial(_show_task_magnet, task_id=task_id)))
+    output = _saved_output(ctx, record)
+    if output is not None:
+        if ctx.fileserver is not None:
+            buttons.append(("Get link", partial(_task_get_link, task_id=task_id)))
+        buttons.append(("Upload again", partial(_task_upload_again, task_id=task_id, page=1, limit=50, back_task=task_id)))
+    if record["status"] == "failed" and record.get("error"):
+        buttons.append(("Show error", partial(_show_task_error, task_id=task_id, page=1, limit=50, back_task=task_id)))
     if is_owner_chat(origin, ctx):
         lines.append(f"`{display_name(record['source'], 100)}`")
         if record["error"]:
             lines.append(display_name(record["error"], 160))
-    return MenuPage("\n".join(lines), [buttons, *rows])
+    button_rows = [buttons[start : start + 2] for start in range(0, len(buttons), 2)]
+    return MenuPage("\n".join(lines), [*button_rows, *footer])
 
 
 async def _show_task_magnet(click: MenuClick, *, task_id: str) -> None:
@@ -319,15 +460,37 @@ async def _show_task_magnet(click: MenuClick, *, task_id: str) -> None:
     await send_inline_menu(ctx.client, ctx.magnet_menu_username, click.origin, f"magnet:{task_id}")
 
 
-async def show_task(click: MenuClick, *, task_id: str) -> None:
+async def _refresh_task_detail(click: MenuClick, *, task_id: str) -> None:
     await click.show(_task_details(click.ctx, click.origin, task_id))
+
+
+async def _toggle_queue_task(click: MenuClick, *, task_id: str) -> None:
+    queue = click.ctx.queue
+    if queue is not None:
+        if queue.paused:
+            queue.resume()
+        else:
+            queue.pause()
+    await show_task(click, task_id=task_id)
+
+
+async def show_task(click: MenuClick, *, task_id: str, notice: str = "") -> None:
+    await click.show(_task_details(click.ctx, click.origin, task_id, notice))
+    queue = click.ctx.queue
+    if queue is not None and queue.get_active_tasks():
+        schedule_menu_refresh(click.ctx, click.menu_id, click.menu, partial(_refresh_task_detail, task_id=task_id))
 
 
 async def open_task_menu(origin: Any, ctx: AppContext, task_id: str, *, notice: str = "") -> bool:
     page = _task_details(ctx, origin, task_id)
     if notice:
         page.text = f"{notice}\n\n{page.text}"
-    return await open_inline_menu(origin, ctx, page) is not None
+    menu = await open_inline_menu(origin, ctx, page)
+    if menu is None:
+        return False
+    if ctx.queue is not None and ctx.queue.get_active_tasks():
+        schedule_menu_refresh(ctx, menu.menu_id, menu, partial(_refresh_task_detail, task_id=task_id))
+    return True
 
 
 async def _confirm_cancel(click: MenuClick, *, task_id: str, page: int) -> None:
@@ -351,6 +514,89 @@ async def _retry_task(click: MenuClick, *, task_id: str, page: int, limit: int) 
     task = await handle_retry(progress, task_id, click.ctx)
     notice = f"Queued retry `{task.id}`." if task is not None else "See the retry message for details."
     await show_tasks(click, history=True, page=page, limit=limit, notice=notice)
+
+
+async def _show_task_error(
+    click: MenuClick, *, task_id: str, page: int = 1, limit: int = 50, back_task: str | None = None,
+) -> None:
+    queue = click.ctx.queue
+    record = queue.get_task_row(task_id) if queue is not None else None
+    error = str(record.get("error") or "No error message was saved.") if record is not None else "Task was not found."
+    if back_task is not None:
+        back = partial(show_task, task_id=back_task)
+        label = "Back to task"
+    else:
+        back = partial(show_tasks, history=True, page=page, limit=limit)
+        label = "Back to history"
+    await click.show(MenuPage(
+        f"**Task `{task_id}` error**\n`{display_name(error, 800)}`", [[(label, back)]],
+    ))
+
+
+async def _task_upload_again(
+    click: MenuClick, *, task_id: str, page: int = 1, limit: int = 50, back_task: str | None = None,
+) -> None:
+    queue = click.ctx.queue
+    record = queue.get_task_row(task_id) if queue is not None else None
+    output = _saved_output(click.ctx, record)
+    back = partial(show_task, task_id=back_task) if back_task is not None else partial(
+        show_tasks, history=True, page=page, limit=limit,
+    )
+    if output is None:
+        await click.show(MenuPage("The local file is no longer available.", [[("Back", back)]]))
+        return
+    root = click.ctx.config.download_dir.resolve()
+    try:
+        name = str(output.path.relative_to(root))
+    except ValueError:
+        name = output.path.name
+    await click.show(MenuPage("Creating the upload task..."))
+    progress = await click.origin.reply("Preparing upload...")
+    task = await handle_upload(progress, name, click.ctx)
+    notice = f"Queued upload `{task.id}`." if task is not None else "See the upload message for details."
+    if back_task is not None:
+        await show_task(click, task_id=back_task, notice=notice)
+    else:
+        await show_tasks(click, history=True, page=page, limit=limit, notice=notice)
+
+
+async def _task_new_link(click: MenuClick, *, task_id: str, page: int = 1, limit: int = 50) -> None:
+    queue = click.ctx.queue
+    record = queue.get_task_row(task_id) if queue is not None else None
+    output = _saved_output(click.ctx, record)
+    back = partial(show_tasks, history=True, page=page, limit=limit)
+    if output is None or click.ctx.fileserver is None:
+        await click.show(MenuPage("The local file is no longer available.", [[("Back", back)]]))
+        return
+    await click.show(_local_expiry_page(output.path, click.origin, click.ctx, back))
+
+
+async def _task_get_link(click: MenuClick, *, task_id: str) -> None:
+    fileserver = click.ctx.fileserver
+    queue = click.ctx.queue
+    record = queue.get_task_row(task_id) if queue is not None else None
+    output = _saved_output(click.ctx, record)
+    back = partial(show_task, task_id=task_id)
+    if fileserver is None or output is None:
+        await click.show(MenuPage("The local file is no longer available.", [[("Back", back)]]))
+        return
+    await click.show(MenuPage("Creating the direct link..."))
+    try:
+        entries = (
+            [fileserver.store.create_link(path, fileserver.ttl_hours) for path in output.selected_files]
+            if output.selected_files is not None
+            else _create_links_for_target(output.path, fileserver, fileserver.ttl_hours)
+        )
+    except (OSError, ValueError):
+        entries = []
+    if not entries:
+        text = "There are no shareable files for this task."
+    else:
+        name = entries[0].filename if len(entries) == 1 else output.path.name
+        text = _format_links_reply(entries, fileserver, name, fileserver.ttl_hours)
+        if not is_owner_chat(click.origin, click.ctx):
+            text = await send_private_links(click.ctx, text)
+    await click.show(MenuPage(text, [[("Back to task", back)]]))
 
 
 @dataclass(frozen=True)
@@ -438,10 +684,50 @@ async def _show_file(click: MenuClick, *, name: str, back: MenuAction) -> None:
     if path is None:
         await click.show(MenuPage("This item is no longer available.", [[("Back", back)]]))
         return
-    buttons = [("Delete", partial(_confirm_delete, name=name, back=back))]
+    rows: list[list[MenuButton]] = [[
+        ("Upload to Telegram", partial(_upload_local, name=name, back=back)),
+        ("Info", partial(_show_file_info, name=name, back=back)),
+    ]]
+    secondary: list[MenuButton] = [("Delete", partial(_confirm_delete, name=name, back=back))]
     if click.ctx.fileserver is not None:
-        buttons.insert(0, ("Create direct link", partial(_choose_local_expiry, path=path, back=back)))
-    await click.show(MenuPage(f"**Download item**\n`{display_name(name)}`", [buttons, [("Back", back)]]))
+        secondary.insert(0, ("Create direct link", partial(_choose_local_expiry, path=path, back=back)))
+    rows.append(secondary)
+    rows.append([("Back", back)])
+    await click.show(MenuPage(f"**Download item**\n`{display_name(name)}`", rows))
+
+
+async def _upload_local(click: MenuClick, *, name: str, back: MenuAction) -> None:
+    await click.show(MenuPage("Starting the upload..."))
+    progress = await click.origin.reply("Preparing upload...")
+    task = await handle_upload(progress, name, click.ctx)
+    if task is None:
+        await click.show(MenuPage("See the upload message for details.", [[("Back", back)]]))
+        return
+    await click.show(MenuPage(
+        f"Queued upload `{task.id}`. Follow its progress in this chat.",
+        [[("View task", partial(show_task, task_id=task.id))], [("Back", back)]],
+    ))
+
+
+async def _show_file_info(click: MenuClick, *, name: str, back: MenuAction) -> None:
+    path = _get_file(click.ctx, name)
+    if path is None:
+        await click.show(MenuPage("This item is no longer available.", [[("Back", back)]]))
+        return
+    try:
+        modified = time.strftime("%d-%m-%Y %H:%M", time.localtime(path.stat().st_mtime))
+    except OSError:
+        modified = "unknown"
+    lines = [
+        f"**File info**\n`{display_name(path.name)}`",
+        f"Size: `{format_bytes(get_entry_size(path))}`",
+        f"Modified: `{modified}`",
+    ]
+    if path.is_file() and is_video_file(path):
+        meta = await probe_video(path)
+        if meta is not None:
+            lines.append(f"Video: `{meta.width}x{meta.height}` · Duration `{format_duration(meta.duration)}`")
+    await click.show(MenuPage("\n".join(lines), [[("Back", back)]]))
 
 
 def _file_identity(path: Path) -> tuple[int, int, int, int]:

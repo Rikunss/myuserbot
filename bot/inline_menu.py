@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("userbot.inline_menu")
 MAX_OPEN_MENUS = 64
 MENU_IDLE_TIMEOUT_SECONDS = 30
+AUTO_REFRESH_SECONDS = 4.0
 MenuAction = Callable[["MenuClick"], Awaitable[None]]
 MenuButton = tuple[str, MenuAction]
 
@@ -36,6 +37,11 @@ class InlineMenu:
     message: Any = None
     expire_on_idle: bool = False
     expiration: asyncio.Task[None] | None = None
+    menu_id: str = ""
+    event: Any = None
+    refresh_task: asyncio.Task[None] | None = None
+    scope: Any = None
+    owner_user_id: int | None = None
 
 
 @dataclass
@@ -47,11 +53,26 @@ class MenuClick:
 
     @property
     def origin(self) -> Any:
-        return self.menu.origin
+        origin = self.menu.origin
+        scope = self.menu.scope
+        if scope is not None:
+            from .handlers import DelegatedCommand
+
+            if not isinstance(origin, DelegatedCommand):
+                return DelegatedCommand(origin, scope)
+        return origin
 
     async def show(self, page: MenuPage) -> None:
         revision = self.menu.revision + 1
-        await self.event.edit(page.text, buttons=_buttons(self.menu_id, page, revision), link_preview=False)
+        buttons = _buttons(self.menu_id, page, revision)
+        if self.event is not None:
+            await self.event.edit(page.text, buttons=buttons, link_preview=False)
+        else:
+            bot = self.ctx.magnet_menu_bot
+            message = self.menu.message
+            if bot is None or message is None:
+                raise RuntimeError("The menu can no longer be edited.")
+            await bot.edit_message(message.chat_id, message.id, page.text, buttons=buttons, link_preview=False)
         self.menu.page = page
         self.menu.revision = revision
 
@@ -89,9 +110,15 @@ def schedule_menu_expiry(
         return None
 
     async def expire() -> None:
-        await asyncio.sleep(MENU_IDLE_TIMEOUT_SECONDS)
+        while True:
+            await asyncio.sleep(MENU_IDLE_TIMEOUT_SECONDS)
+            if ctx.queue is not None and ctx.queue.get_active_tasks():
+                continue
+            break
         if menu_id is not None:
-            ctx.inline_menus.pop(menu_id, None)
+            menu = ctx.inline_menus.pop(menu_id, None)
+            if menu is not None:
+                _cancel_refresh(menu)
         if callable(delete):
             try:
                 await delete()
@@ -110,6 +137,45 @@ def _cancel_expiry(menu: InlineMenu) -> None:
         menu.expiration = None
 
 
+def _cancel_refresh(menu: InlineMenu) -> None:
+    if menu.refresh_task is not None:
+        menu.refresh_task.cancel()
+        menu.refresh_task = None
+
+
+def schedule_menu_refresh(ctx: AppContext, menu_id: str, menu: InlineMenu, refresh: MenuAction) -> None:
+    """Redraw a menu every few seconds while tasks are active."""
+    _cancel_refresh(menu)
+    if menu.event is None and ctx.magnet_menu_bot is None:
+        return
+
+    async def loop() -> None:
+        while ctx.inline_menus.get(menu_id) is menu:
+            if ctx.queue is None or not ctx.queue.get_active_tasks():
+                return
+            await asyncio.sleep(AUTO_REFRESH_SECONDS)
+            if ctx.inline_menus.get(menu_id) is not menu:
+                return
+            if menu.lock.locked():
+                continue
+            async with menu.lock:
+                if ctx.inline_menus.get(menu_id) is not menu:
+                    return
+                click = MenuClick(ctx, menu.event, menu_id, menu)
+                try:
+                    await refresh(click)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Could not refresh an inline menu (%s).", type(exc).__name__)
+                    return
+
+    task = asyncio.create_task(loop())
+    menu.refresh_task = task
+    ctx.pending_menu_expirations.add(task)
+    task.add_done_callback(ctx.pending_menu_expirations.discard)
+
+
 def _schedule_idle_expiry(ctx: AppContext, menu_id: str, menu: InlineMenu) -> None:
     if menu.expire_on_idle:
         _cancel_expiry(menu)
@@ -124,7 +190,11 @@ async def open_inline_menu(
     if ctx.client is None or not username:
         return None
     menu_id = secrets.token_hex(8)
-    menu = InlineMenu(origin, page, expire_on_idle=expire_on_idle)
+    scope = getattr(origin, "scope", None)
+    menu = InlineMenu(
+        origin, page, expire_on_idle=expire_on_idle, menu_id=menu_id,
+        scope=scope, owner_user_id=scope.user_id if scope is not None else ctx.owner_id,
+    )
     ctx.inline_menus[menu_id] = menu
     try:
         menu.message = await asyncio.wait_for(
@@ -168,19 +238,31 @@ async def handle_menu_query(event: Any, ctx: AppContext, menu_id: str) -> None:
 
 
 async def handle_menu_button(event: Any, ctx: AppContext) -> None:
-    if not is_owner(event.sender_id, ctx.owner_id):
-        await event.answer("Only the userbot owner can use this menu.", alert=True)
-        return
     try:
         _, menu_id, revision, row, column = event.data.decode("ascii").split(":")
         revision, row, column = int(revision), int(row), int(column)
         if min(revision, row, column) < 0:
             raise ValueError
     except ValueError:
+        if not is_owner(event.sender_id, ctx.owner_id):
+            await event.answer("Only the userbot owner can use this menu.", alert=True)
+            return
         await event.answer("This menu button is unavailable.", alert=True)
         return
 
     menu = ctx.inline_menus.get(menu_id)
+    if menu is not None:
+        allowed = menu.owner_user_id if menu.owner_user_id is not None else ctx.owner_id
+        if event.sender_id != allowed:
+            message = (
+                "This menu belongs to another user." if menu.scope is not None
+                else "Only the userbot owner can use this menu."
+            )
+            await event.answer(message, alert=True)
+            return
+    elif not is_owner(event.sender_id, ctx.owner_id):
+        await event.answer("Only the userbot owner can use this menu.", alert=True)
+        return
     if menu is None:
         await event.answer("This menu has expired. Send the command again.", alert=True)
         return
@@ -201,6 +283,8 @@ async def handle_menu_button(event: Any, ctx: AppContext) -> None:
             return
         ctx.inline_menus[menu_id] = ctx.inline_menus.pop(menu_id)
         _cancel_expiry(menu)
+        _cancel_refresh(menu)
+        menu.event = event
         click = MenuClick(ctx, event, menu_id, menu)
         try:
             await event.answer()

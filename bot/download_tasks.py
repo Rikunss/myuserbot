@@ -28,6 +28,7 @@ class DownloadRequest:
     download_format: str | None = None
     retry_cmd: str | None = None
     can_reuse: Callable[[DownloadOutput], Awaitable[bool]] | None = None
+    batch_label: str | None = None
 
 
 @dataclass
@@ -137,7 +138,14 @@ async def submit_download(
 ) -> TaskRecord | None:
     """Resolve duplicates and submit the requested delivery to the existing queue."""
     from .command_menus import open_task_menu, show_task
-    from .handlers import _ensure_space_or_reply, _make_reporter, delegated_task_scope, owns_command_message, safe_edit
+    from .handlers import (
+        _ensure_space_or_reply,
+        _make_reporter,
+        delegated_task_scope,
+        owns_command_message,
+        safe_edit,
+        set_message_reaction,
+    )
 
     queue = ctx.queue
     assert queue is not None
@@ -244,6 +252,10 @@ async def submit_download(
             logger.warning("Could not delete the progress message for task %s (%s).", task.id, type(exc).__name__)
 
     async def on_finish(summary: str) -> None:
+        if task.status == "completed":
+            await set_message_reaction(ctx, event, "✅")
+        elif task.status == "failed":
+            await set_message_reaction(ctx, event, "❌")
         if (
             task.status == "cancelled"
             and owns_command_message(event, ctx)
@@ -257,8 +269,10 @@ async def submit_download(
 
     task = queue.submit(
         request.kind, request.source, runner, on_finish=on_finish,
-        retry_cmd=request.retry_cmd, download_format=download_format, scope=scope,
+        retry_cmd=request.retry_cmd, download_format=download_format,
+        batch_label=request.batch_label, scope=scope,
     )
+    await set_message_reaction(ctx, event, "👀")
     verb = "Queued reuse task" if output is not None else "Queued task"
     await safe_edit(event, f"{verb} `{task.id}` (`{request.kind}`).")
     return task

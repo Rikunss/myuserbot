@@ -10,6 +10,16 @@ from typing import Any, Callable, Coroutine
 from .storage import format_bytes, format_duration
 
 PROGRESS_INTERVAL_SECONDS = 5.0
+STAGE_ICONS = {
+    "queued": "⏳",
+    "download": "⬇️",
+    "selecting": "📂",
+    "processing": "⚙️",
+    "upload": "⬆️",
+    "checking download URL": "🔎",
+    "fetching magnet metadata": "🧲",
+    "preparing upload": "📦",
+}
 
 
 @dataclass
@@ -32,10 +42,10 @@ class ProgressSnapshot:
 
 def _render_bar(percent: float, width: int = 12) -> str:
     filled = max(0, min(width, int(round((percent / 100.0) * width))))
-    return f"[{'#' * filled}{'-' * (width - filled)}]"
+    return f"{'█' * filled}{'░' * (width - filled)}"
 
 
-def format_progress_message(task_id: str, snap: ProgressSnapshot) -> str:
+def format_progress_message(task_id: str, snap: ProgressSnapshot, *, batch: str | None = None) -> str:
     """Build a progress message for the task."""
     name = snap.filename or "Preparing..."
     if len(name) > 80:
@@ -47,14 +57,20 @@ def format_progress_message(task_id: str, snap: ProgressSnapshot) -> str:
     size_part = f"{downloaded} / {total}"
     speed_part = f"{format_bytes(snap.speed, iec_units=True)}/s" if snap.speed > 0 else "-"
     eta_part = format_duration(snap.eta) if snap.eta is not None and snap.eta >= 0 else "-"
+    icon = STAGE_ICONS.get(snap.stage, "•")
 
-    return (
-        f"**Task `{task_id}`** — `{snap.stage}`\n"
-        f"• File: `{name}`\n"
-        f"• Progress: `{_render_bar(pct)} {pct:.1f}%`\n"
-        f"• Size: `{size_part}`\n"
-        f"• Speed: `{speed_part}` | ETA: `{eta_part}`"
-    )
+    lines = [
+        f"**Task `{task_id}`** — {icon} `{snap.stage}`",
+        f"• File: `{name}`",
+    ]
+    if batch:
+        lines.append(f"• Batch: `{batch}`")
+    lines.extend([
+        f"• Progress: `{_render_bar(pct)} {pct:.1f}%`",
+        f"• Size: `{size_part}`",
+        f"• Speed: `{speed_part}` | ETA: `{eta_part}`",
+    ])
+    return "\n".join(lines)
 
 
 EditFunc = Callable[[Any, str], Coroutine[Any, Any, bool]]
@@ -71,12 +87,14 @@ class ProgressReporter:
         *,
         interval: float = PROGRESS_INTERVAL_SECONDS,
         on_snapshot: Callable[[ProgressSnapshot], None] | None = None,
+        batch: str | None = None,
     ) -> None:
         self.task_id = task_id
         self.target = target
         self._edit_fn = edit_fn
         self.interval = interval
         self._on_snapshot = on_snapshot
+        self.batch = batch
         self._last_edit_at = 0.0
         self._last_text = ""
         self._lock = asyncio.Lock()
@@ -90,7 +108,7 @@ class ProgressReporter:
         if not force and (now - self._last_edit_at) < self.interval:
             return False
 
-        text = format_progress_message(self.task_id, snap)
+        text = format_progress_message(self.task_id, snap, batch=self.batch)
         async with self._lock:
             now = time.monotonic()
             if not force and (now - self._last_edit_at) < self.interval:

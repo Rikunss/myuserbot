@@ -185,15 +185,23 @@ async def handle_magnet_query(event: Any, ctx: AppContext) -> None:
 
 
 async def handle_magnet_button(event: Any, ctx: AppContext) -> None:
-    if event.sender_id != ctx.owner_id:
-        await event.answer("Only the userbot owner can use this menu.", alert=True)
-        return
     try:
         _, task_id, action, folder_id, page, *arguments = event.data.decode("ascii").split(":")
-        selection = ctx.magnet_selections.get(task_id)
-        if selection is None or not selection.pending:
-            await event.answer("This magnet task is no longer waiting for a file selection.", alert=True)
+    except ValueError:
+        await event.answer("Invalid magnet menu button.", alert=True)
+        return
+    selection = ctx.magnet_selections.get(task_id)
+    if selection is not None and selection.scope is not None:
+        if event.sender_id != selection.scope.user_id:
+            await event.answer("This menu belongs to another user.", alert=True)
             return
+    elif event.sender_id != ctx.owner_id:
+        await event.answer("Only the userbot owner can use this menu.", alert=True)
+        return
+    if selection is None or not selection.pending:
+        await event.answer("This magnet task is no longer waiting for a file selection.", alert=True)
+        return
+    try:
         view = get_magnet_page(selection, int(folder_id), int(page))
         if action == "toggle" and len(arguments) == 1:
             index = int(arguments[0])

@@ -210,6 +210,181 @@ class ExtrasTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await queue.stop()
 
+    async def test_upload_existing_file_and_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dl_dir = tmp_path / "dl"
+            dl_dir.mkdir()
+            sample = dl_dir / "sample.bin"
+            sample.write_bytes(b"sample data")
+            folder = dl_dir / "pack"
+            folder.mkdir()
+            (folder / "a.txt").write_text("alpha", encoding="utf-8")
+            (folder / "b.txt").write_text("beta", encoding="utf-8")
+            (dl_dir / "empty").mkdir()
+            outside = tmp_path / "outside.txt"
+            outside.write_text("secret", encoding="utf-8")
+
+            cfg = Config.load(
+                environ={
+                    "API_ID": "123",
+                    "API_HASH": "hash",
+                    "DATA_DIR": str(tmp_path / "data"),
+                    "DOWNLOAD_DIR": str(dl_dir),
+                    "MIN_FREE_GB": "0",
+                    "AUTO_DELETE": "true",
+                }
+            )
+            queue = TaskQueue(cfg.db_path, cfg.temp_dir, max_concurrent=1)
+            await queue.start()
+            ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic(), queue=queue)
+
+            def make_event(text: str) -> FakeEvent:
+                event = FakeEvent(sender_id=42, raw_text=text)
+                event.chat_id = 42
+                event.id = 7
+                return event
+
+            try:
+                upload = AsyncMock(return_value=1)
+                with patch("bot.handlers.upload_files", upload):
+                    file_evt = make_event(".upload sample.bin")
+                    self.assertTrue(await dispatch_message(file_evt, ctx))
+                    self.assertIn("Queued task", file_evt.edits[-1])
+                    await asyncio.wait_for(queue._queue.join(), timeout=5)
+
+                    self.assertEqual(Path(upload.await_args.args[2][0]).name, "sample.bin")
+                    self.assertEqual(upload.await_args.args[1], 42)
+                    self.assertFalse(upload.await_args.kwargs["auto_delete"])
+                    self.assertIn("Completed task", file_evt.edits[-1])
+                    self.assertIn("sample.bin", file_evt.edits[-1])
+                    self.assertTrue(sample.exists(), "the local copy must stay on disk")
+
+                    folder_evt = make_event(".upload pack")
+                    self.assertTrue(await dispatch_message(folder_evt, ctx))
+                    await asyncio.wait_for(queue._queue.join(), timeout=5)
+
+                    uploaded_names = sorted(Path(path).name for path in upload.await_args.args[2])
+                    self.assertEqual(uploaded_names, ["a.txt", "b.txt"])
+                    self.assertIn("pack", folder_evt.edits[-1])
+                    self.assertTrue(sample.exists() and (folder / "a.txt").exists())
+
+                    for text, expected in (
+                        (".upload empty", "has no files to upload"),
+                        (".upload missing.bin", "was not found"),
+                        (".upload ../outside.txt", "was not found"),
+                        (".upload", "Use `"),
+                    ):
+                        bad_evt = make_event(text)
+                        await dispatch_message(bad_evt, ctx)
+                        self.assertIn(expected, bad_evt.edits[-1], text)
+                    self.assertEqual(upload.await_count, 2)
+                    self.assertTrue(outside.exists(), "files outside DOWNLOAD_DIR must stay private")
+
+                    rows = queue.list_history(5)
+                    self.assertEqual({row["kind"] for row in rows}, {"upload"})
+                    self.assertEqual({row["retry_cmd"] for row in rows}, {"sample.bin", "pack"})
+            finally:
+                await queue.stop()
+
+    async def test_upload_split_and_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dl_dir = tmp_path / "dl"
+            dl_dir.mkdir()
+            big = dl_dir / "big.bin"
+            big.write_bytes(b"x" * (1024 * 1024 + 512 * 1024))
+
+            cfg = Config.load(
+                environ={
+                    "API_ID": "123",
+                    "API_HASH": "hash",
+                    "DATA_DIR": str(tmp_path / "data"),
+                    "DOWNLOAD_DIR": str(dl_dir),
+                    "MIN_FREE_GB": "0",
+                    "UPLOAD_LIMIT_MB": "1",
+                }
+            )
+            queue = TaskQueue(cfg.db_path, cfg.temp_dir, max_concurrent=1)
+            await queue.start()
+            ctx = AppContext(config=cfg, owner_id=42, started_at=time.monotonic(), queue=queue)
+
+            def make_event(text: str) -> FakeEvent:
+                event = FakeEvent(sender_id=42, raw_text=text)
+                event.chat_id = 42
+                event.id = 8
+                return event
+
+            try:
+                seen: list[list[tuple[str, int]]] = []
+
+                async def fake_upload(_client, _chat_id, paths, **kwargs):
+                    seen.append([(Path(path).name, Path(path).stat().st_size) for path in paths])
+                    if len(seen) == 1:
+                        raise RuntimeError("network busy")
+                    return 2
+
+                upload = AsyncMock(side_effect=fake_upload)
+                with patch("bot.handlers.upload_files", upload):
+                    split_evt = make_event(".upload big.bin")
+                    self.assertTrue(await dispatch_message(split_evt, ctx))
+                    with self.assertLogs("userbot.queue", level="ERROR"):
+                        await asyncio.wait_for(queue._queue.join(), timeout=5)
+
+                    failed = next(row for row in queue.list_history(5) if row["status"] == "failed")
+                    self.assertIn("network busy", failed["error"])
+                    self.assertTrue(big.exists())
+
+                    retry_evt = make_event(f".retry {failed['id']}")
+                    self.assertTrue(await dispatch_message(retry_evt, ctx))
+                    await asyncio.wait_for(queue._queue.join(), timeout=5)
+
+                self.assertEqual(
+                    seen[-1], [("big.bin.part001", 1024 * 1024), ("big.bin.part002", 512 * 1024)]
+                )
+                self.assertFalse(upload.await_args.kwargs["auto_delete"])
+                self.assertIn("Completed task", retry_evt.edits[-1])
+                self.assertIn("(2 uploads)", retry_evt.edits[-1])
+                self.assertTrue(big.exists())
+            finally:
+                await queue.stop()
+
+
+    async def test_queue_pause_resume_and_progress_visuals(self) -> None:
+        from bot.progress import ProgressSnapshot, format_progress_message
+
+        text = format_progress_message(
+            "t1", ProgressSnapshot("download", "video.mp4", 5, 10, speed=2, eta=3), batch="2/5",
+        )
+        self.assertIn("⬇️", text)
+        self.assertIn("█", text)
+        self.assertIn("░", text)
+        self.assertIn("Batch: `2/5`", text)
+        self.assertIn("50.0%", text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = TaskQueue(Path(tmp) / "state.db", Path(tmp) / "tmp", max_concurrent=1)
+            await queue.start()
+            try:
+                started = asyncio.Event()
+
+                async def runner(_task) -> str:
+                    started.set()
+                    return "ok"
+
+                queue.pause()
+                self.assertTrue(queue.paused)
+                task = queue.submit("mirror", "https://example.com/a.iso", runner)
+                await asyncio.sleep(0.05)
+                self.assertFalse(started.is_set())
+                self.assertEqual(task.status, "queued")
+                queue.resume()
+                await asyncio.wait_for(queue._queue.join(), timeout=5)
+                self.assertTrue(started.is_set())
+                self.assertEqual(task.status, "completed")
+            finally:
+                await queue.stop()
+
 
 async def _noop_runner(_task) -> str:
     return "ok"

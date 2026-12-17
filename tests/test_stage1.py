@@ -279,7 +279,7 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
                 "Direct Links": "`!unlink <id>`",
                 "Command Access": "`!grant <user_id> <commands>`",
             }
-            self.assertEqual(list(buttons), ["Tasks", "Files", "Links", "System", "Access", "Help"])
+            self.assertEqual(list(buttons), ["Tasks", "Files", "Links", "System", "Access", "Help", "Pause queue"])
             denied = await press(buttons["Help"], sender_id=7)
             denied.answer.assert_awaited_once_with("Only the userbot owner can use this menu.", alert=True)
             denied.edit.assert_not_awaited()

@@ -18,6 +18,7 @@ from bot.fileserver import FileServer, LinkStore
 from bot.handlers import AppContext, dispatch_message
 from bot.link_sources import LinkSource, LinkSourceError, resolve_http_source
 from bot.queue import TaskQueue
+from bot.ytdl import YtdlError, is_ytdlp_url
 
 
 class Response:
@@ -226,3 +227,104 @@ class LinkSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.list_active(limit=5), [])
         self.assertFalse(html.exists())
         self.assertIn("The download server returned a web page", event.edit.await_args.args[0])
+
+    def test_ytdlp_url_detection(self) -> None:
+        for url in (
+            "https://youtu.be/abc",
+            "https://www.youtube.com/watch?v=abc",
+            "https://vimeo.com/76979871",
+            "https://player.vimeo.com/video/76979871",
+            "https://vm.tiktok.com/ZMabc/",
+            "https://www.tiktok.com/@user/video/123",
+            "https://x.com/user/status/123",
+            "https://mobile.twitter.com/user/status/123",
+            "https://www.instagram.com/reel/abc/",
+        ):
+            self.assertTrue(is_ytdlp_url(url), url)
+        for url in (
+            "https://example.test/video",
+            "https://notvimeo.com/video/1",
+            "https://vimeo.com.example.test/video/1",
+            "https://mega.nz/file/abc#key",
+            "ftp://vimeo.com/video/1",
+            "magnet:?xt=urn:btih:abc",
+            "",
+        ):
+            self.assertFalse(is_ytdlp_url(url), url)
+
+    async def test_link_uses_ytdlp_for_other_media_sites(self) -> None:
+        sites = (
+            "https://vimeo.com/76979871",
+            "https://www.tiktok.com/@user/video/1234567890",
+            "https://x.com/user/status/1234567890",
+            "https://www.instagram.com/reel/abc123/",
+        )
+        ctx, queue, store = await self.start_bot()
+        ctx.config.managed_youtube_cookies_file.write_text(
+            "# Netscape HTTP Cookie File\n", encoding="utf-8"
+        )
+
+        for index, url in enumerate(sites, start=1):
+            async def download(target, *, download_dir, **_kwargs):
+                path = Path(download_dir) / f"clip-{index}.mp4"
+                path.write_bytes(b"video")
+                return path
+
+            event = SimpleNamespace(sender_id=42, chat_id=42, raw_text=f".link {url}", edit=AsyncMock())
+            with (
+                patch("bot.handlers.download_media", side_effect=download) as ytdlp,
+                patch("bot.handlers.download_via_aria2") as aria2,
+            ):
+                self.assertTrue(await dispatch_message(event, ctx))
+                await asyncio.wait_for(queue._queue.join(), timeout=5)
+
+            aria2.assert_not_awaited()
+            self.assertEqual(ytdlp.await_args.args, (url,))
+            self.assertIsNone(ytdlp.await_args.kwargs["cookies_file"])
+            self.assertEqual(Path(ytdlp.await_args.kwargs["download_dir"]), ctx.config.download_dir)
+            self.assertEqual(self.requests, [])
+
+        filenames = {link.filename for link in store.list_active(limit=10)}
+        self.assertEqual(filenames, {f"clip-{index}.mp4" for index in range(1, len(sites) + 1)})
+
+    async def test_link_keeps_youtube_ytdlp_path_and_cookies(self) -> None:
+        url = "https://www.youtube.com/watch?v=abc123"
+        ctx, queue, store = await self.start_bot()
+        cookies = ctx.config.managed_youtube_cookies_file
+        cookies.parent.mkdir(parents=True, exist_ok=True)
+        cookies.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+        async def download(_url, *, download_dir, **_kwargs):
+            path = Path(download_dir) / "youtube.mp4"
+            path.write_bytes(b"video")
+            return path
+
+        event = SimpleNamespace(sender_id=42, chat_id=42, raw_text=f".link {url}", edit=AsyncMock())
+        with (
+            patch("bot.handlers.download_media", side_effect=download) as ytdlp,
+            patch("bot.handlers.download_via_aria2") as aria2,
+        ):
+            self.assertTrue(await dispatch_message(event, ctx))
+            await asyncio.wait_for(queue._queue.join(), timeout=5)
+
+        aria2.assert_not_awaited()
+        self.assertEqual(ytdlp.await_args.args, (url,))
+        self.assertEqual(ytdlp.await_args.kwargs["cookies_file"], cookies)
+        self.assertEqual(self.requests, [])
+
+    async def test_link_reports_ytdlp_errors_for_media_sites(self) -> None:
+        url = "https://vimeo.com/76979871"
+        ctx, queue, store = await self.start_bot()
+
+        event = SimpleNamespace(sender_id=42, chat_id=42, raw_text=f".link {url}", edit=AsyncMock())
+        with (
+            self.assertLogs("userbot.queue", level="ERROR"),
+            patch("bot.handlers.download_media", side_effect=YtdlError("Unsupported URL")),
+            patch("bot.handlers.download_via_aria2") as aria2,
+        ):
+            self.assertTrue(await dispatch_message(event, ctx))
+            await asyncio.wait_for(queue._queue.join(), timeout=5)
+
+        aria2.assert_not_awaited()
+        self.assertEqual(store.list_active(limit=5), [])
+        self.assertIn("Unsupported URL", event.edit.await_args.args[0])

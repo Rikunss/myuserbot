@@ -55,6 +55,7 @@ Run the start command from the project folder and sign in when prompted. Send `.
 | `.batch` | Queue up to 10 URLs. Put each URL on a new line in the same message. |
 | `.status`, `.cancel <id>`, `.history`, `.retry <id>` | View, cancel, or retry tasks. |
 | `.ls [keyword]`, `.del <filename>` | Browse or delete local downloads. |
+| `.upload <filename or folder>` | Upload an existing file or folder from `DOWNLOAD_DIR`. The local copy is kept. |
 | `.link <url or filename> [--ttl 2h] [--share]` | Create an expiring link from a file URL, download page, MEGA share, or local file. |
 | `.links`, `.unlink <id>` | List or revoke direct links. |
 | `.sys`, `.ping`, `.speedtest`, `.logs`, `.restart` | Check or manage the userbot. |
@@ -82,7 +83,16 @@ Grants persist across restarts. Users send text commands in a DM or shared chat 
 
 Create a companion bot with `/newbot` in `@BotFather`, enable inline mode with `/setinline`, and put the token in `MAGNET_MENU_BOT_TOKEN` in `.env`. Restart the userbot.
 
-When an inline menu is the command response, the bot removes the typed message after the menu posts. Chats that restrict inline menus use text responses. The dashboard expires after 30 seconds of inactivity.
+When an inline menu is the command response, the bot removes the typed message after the menu posts. Chats that restrict inline menus use text responses. The dashboard expires after 30 seconds of inactivity. Menus stay open while a task is active.
+
+Interactive controls in the companion bot:
+
+- The dashboard shows active and queued tasks, the queue state, and a storage bar. Use **Pause queue** and **Resume queue** to hold new tasks.
+- In **Files**, open an item to use **Upload to Telegram**, **Info**, **Create direct link**, or **Delete**.
+- **Tasks** shows live progress while a task runs. Open a task for its progress card, **Cancel**, **Get link**, **Upload again**, or **Show error**.
+- In **History**, failed tasks have **Retry** and **Error**. Completed tasks with a saved file have **Upload** and **Link**.
+- Granted users get buttons for their own downloads and magnet file selection.
+- Inline search: type `@your_bot file <keyword>` to find files in `DOWNLOAD_DIR`, or `@your_bot yt <keyword>` to search YouTube.
 
 ### Public direct links
 

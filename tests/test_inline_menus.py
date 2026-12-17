@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 import tempfile
 import time
@@ -18,9 +19,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from bot.config import Config
 from bot.download_menus import handle_info_query
 from bot.fileserver import FileServer, LinkStore
-from bot.handlers import AppContext, dispatch_message
+from bot.handlers import AppContext, dispatch_message, set_message_reaction
+from bot.inline_bot import INLINE_QUERY_PATTERN
 from bot.inline_menu import handle_menu_button, handle_menu_query
+from bot.inline_search import handle_file_query, handle_yt_query
 from bot.link_sources import LinkSource
+from bot.progress import ProgressSnapshot
 from bot.mega import MegaFile, MegaFolder
 from bot.queue import TaskQueue
 from bot.speedtest import SpeedtestResult
@@ -40,7 +44,7 @@ class Message:
     async def get_input_chat(self) -> int:
         return self.chat_id
 
-    async def edit(self, text: str) -> None:
+    async def edit(self, text: str, **_kwargs) -> None:
         self.edits.append(text)
 
     async def reply(self, text: str, **kwargs) -> Message:
@@ -988,3 +992,275 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             url="https://example.com/image.jpg", size=0, mime_type="image/jpeg", attributes=[],
         )
         inline.answer.assert_awaited_once_with([article.return_value], cache_time=0, private=True)
+
+    async def test_dashboard_shows_queue_state_and_toggles_queue(self) -> None:
+        await self.send(Message(".menu"))
+        self.assertIn("Queue: `running`", self.page["text"])
+        self.assertIn("Storage:", self.page["text"])
+        self.assertIn("Pause queue", self.buttons())
+        await self.press("Pause queue")
+        self.assertTrue(self.queue.paused)
+        self.assertIn("Queue: `paused`", self.page["text"])
+        self.assertIn("Resume queue", self.buttons())
+        await self.press("Resume queue")
+        self.assertFalse(self.queue.paused)
+        self.assertIn("Pause queue", self.buttons())
+
+    async def test_file_page_upload_and_info_buttons(self) -> None:
+        folder = self.ctx.config.download_dir
+        clip = folder / "clip.mp4"
+        clip.write_bytes(b"video-bytes")
+        await self.send(Message(".ls"))
+        await self.press(self.button_for("clip.mp4 ·"))
+        self.assertIn("Upload to Telegram", self.buttons())
+        self.assertIn("Info", self.buttons())
+        meta = SimpleNamespace(width=1280, height=720, duration=95)
+        with patch("bot.command_menus.probe_video", AsyncMock(return_value=meta)) as probe:
+            await self.press("Info")
+        probe.assert_awaited_once()
+        self.assertIn("1280x720", self.page["text"])
+        self.assertIn("1m 35s", self.page["text"])
+        self.assertIn("11 B", self.page["text"])
+        await self.press("Back")
+        await self.press(self.button_for("clip.mp4 ·"))
+        with patch("bot.handlers.upload_files", return_value=1) as upload:
+            await self.press("Upload to Telegram")
+            self.assertIn("Queued upload", self.page["text"])
+            row = self.queue.list_history(1)[0]
+            self.assertEqual(row["kind"], "upload")
+            self.assertEqual(row["source"], "clip.mp4")
+            await self.queue.start()
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+        upload.assert_awaited_once()
+        self.assertTrue(clip.exists())
+
+    async def test_task_page_auto_refreshes_while_a_task_runs(self) -> None:
+        release = asyncio.Event()
+
+        async def runner(_task):
+            await release.wait()
+            return "done"
+
+        task = self.queue.submit("mirror", "https://example.com/big.iso", runner)
+        await self.send(Message(".status"))
+        self.assertIn(f"Details {task.id}", self.buttons())
+        self.assertIn(f"Cancel {task.id}", self.buttons())
+        self.assertIn("Pause queue", self.buttons())
+        with patch("bot.inline_menu.AUTO_REFRESH_SECONDS", 0.01):
+            await self.press("Refresh")
+            task.snapshot = ProgressSnapshot("download", "big.iso", 50, 100, speed=10, eta=5)
+            for _ in range(100):
+                if "50.0%" in self.page["text"]:
+                    break
+                await asyncio.sleep(0.01)
+        self.assertIn("50.0%", self.page["text"])
+        ok, _ = await self.queue.cancel(task.id)
+        self.assertTrue(ok)
+        menu, = self.ctx.inline_menus.values()
+        if menu.refresh_task is not None:
+            menu.refresh_task.cancel()
+            await asyncio.gather(menu.refresh_task, return_exceptions=True)
+
+    async def test_task_detail_get_link_for_completed_link_task(self) -> None:
+        await self.queue.start()
+        self.ctx.mirror = object()
+        hold = asyncio.Event()
+        started = asyncio.Event()
+
+        async def fetch(_client, *, download_dir, **_kwargs):
+            path = Path(download_dir) / "movie.zip"
+            path.write_bytes(b"zip")
+            started.set()
+            await hold.wait()
+            return path
+
+        command = Message(".link https://example.com/movie.zip --ttl 2h", chat_id=42)
+        with (
+            patch("bot.handlers.resolve_http_source", side_effect=LinkSource),
+            patch("bot.handlers.download_via_aria2", side_effect=fetch),
+        ):
+            await self.send(command)
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task, = self.queue.get_active_tasks()
+            await self.send(Message(".status", chat_id=42))
+            await self.press(f"Details {task.id}")
+            self.assertIn(task.id, self.page["text"])
+            self.assertIn("Cancel", self.buttons())
+            self.assertIn("Pause queue", self.buttons())
+            self.assertNotIn("Get link", self.buttons())
+            hold.set()
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+            await self.press("Refresh")
+        self.assertIn("completed", self.page["text"])
+        self.assertIn("Get link", self.buttons())
+        await self.press("Get link")
+        entries = self.links.list_active(limit=5)
+        self.assertEqual(len(entries), 2)
+        self.assertTrue(any(entry.token in self.page["text"] for entry in entries))
+        self.assertIn("Back to task", self.buttons())
+
+    async def test_menu_expiry_waits_while_tasks_are_active(self) -> None:
+        command = Message(".menu")
+        command.delete = AsyncMock()
+        posted = Message("Userbot menu", chat_id=command.chat_id, message_id=2)
+        posted.delete = AsyncMock()
+        self.result.click.return_value = posted
+        release = asyncio.Event()
+
+        async def runner(_task):
+            await release.wait()
+            return "done"
+
+        task = self.queue.submit("mirror", "https://example.com/big.iso", runner)
+        with patch("bot.inline_menu.MENU_IDLE_TIMEOUT_SECONDS", 0.01):
+            await self.send(command)
+            menu, = self.ctx.inline_menus.values()
+            await asyncio.sleep(0.05)
+            self.assertIn(menu.menu_id, self.ctx.inline_menus)
+            posted.delete.assert_not_awaited()
+            release.set()
+            await self.queue.start()
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+            for _ in range(100):
+                if not self.ctx.inline_menus:
+                    break
+                await asyncio.sleep(0.01)
+        self.assertEqual(task.status, "completed")
+        self.assertEqual(self.ctx.inline_menus, {})
+        posted.delete.assert_awaited_once_with()
+
+    async def test_delegated_user_uses_download_menu_and_scope(self) -> None:
+        self.ctx.command_grants.update(71, {"yt"}, grant=True)
+        await self.queue.start()
+
+        async def fetch(_url, *, download_dir, **_kwargs):
+            path = Path(download_dir) / "video.mp4"
+            path.write_bytes(b"video")
+            return path
+
+        command = Message(".yt https://youtu.be/shared", chat_id=71)
+        command.sender_id = 71
+        with (
+            patch("bot.handlers.download_media", side_effect=fetch) as download,
+            patch("bot.handlers.upload_files", return_value=1) as upload,
+        ):
+            await self.send(command)
+            self.assertIn("720p (default)", self.buttons())
+            denied = await self.press("720p (default)", sender_id=42)
+            denied.assert_awaited_once_with("This menu belongs to another user.", alert=True)
+            await self.press("720p (default)", sender_id=71)
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+        self.assertIsNone(download.await_args.kwargs["cookies_file"])
+        self.assertEqual(upload.await_args.args[1], 71)
+        row = self.queue.list_history(1)[0]
+        self.assertEqual(row["status"], "completed")
+        task = next(iter(self.queue._tasks.values()))
+        self.assertEqual((task.scope.user_id, task.scope.chat_id), (71, 71))
+
+    async def test_history_actions_upload_link_and_error(self) -> None:
+        await self.queue.start()
+        self.ctx.mirror = object()
+
+        async def fake_download(_mirror, *, download_dir, **_kwargs):
+            path = Path(download_dir) / "saved.bin"
+            path.write_bytes(b"saved")
+            return path
+
+        with (
+            patch("bot.handlers.resolve_http_source", side_effect=LinkSource),
+            patch("bot.handlers.download_via_aria2", side_effect=fake_download),
+        ):
+            await self.send(Message(".link https://example.com/saved.bin --ttl 2h", chat_id=42))
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+        completed = next(row for row in self.queue.list_history(5) if row["kind"] == "link")
+        self.assertEqual(completed["status"], "completed")
+
+        async def failing(_task):
+            raise RuntimeError("disk exploded")
+
+        failed = self.queue.submit("yt", "https://youtu.be/bad", failing, retry_cmd="https://youtu.be/bad 720")
+        with self.assertLogs("userbot.queue", level="ERROR"):
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+        self.assertEqual(failed.status, "failed")
+
+        await self.send(Message(".history 5", chat_id=42))
+        await self.press(f"Error {failed.id}")
+        self.assertIn("disk exploded", self.page["text"])
+        await self.press("Back to history")
+        await self.press(f"Link {completed['id']}")
+        self.assertIn("Default (12h)", self.buttons())
+        await self.press("2h")
+        self.assertIn("https://dl.example.com/", self.page["text"])
+        self.assertIn("Back to files", self.buttons())
+
+        await self.send(Message(".history 5", chat_id=42))
+        with patch("bot.handlers.upload_files", return_value=1) as upload:
+            await self.press(f"Upload {completed['id']}")
+            await asyncio.wait_for(self.queue._queue.join(), timeout=5)
+        upload.assert_awaited_once()
+        self.assertIn("Queued upload", self.page["text"])
+
+    async def test_inline_search_for_files_and_youtube(self) -> None:
+        folder = self.ctx.config.download_dir
+        (folder / "clip-one.mp4").write_bytes(b"12345")
+        (folder / "song.mp3").write_bytes(b"123")
+
+        def make_article(*args, **kwargs):
+            return SimpleNamespace(args=args, kwargs=kwargs)
+
+        article = Mock(side_effect=make_article)
+        event = SimpleNamespace(sender_id=42, builder=SimpleNamespace(article=article), answer=AsyncMock())
+        await handle_file_query(event, self.ctx, "clip")
+        results = event.answer.await_args.args[0]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].args[0], "clip-one.mp4")
+        self.assertEqual(results[0].kwargs["description"], "5 B")
+
+        denied = SimpleNamespace(sender_id=7, builder=SimpleNamespace(article=article), answer=AsyncMock())
+        await handle_file_query(denied, self.ctx, "clip")
+        denied.answer.assert_awaited_once_with([], cache_time=0, private=True)
+
+        found = [{"title": "Demo video", "url": "https://www.youtube.com/watch?v=abc", "duration": 65}]
+        with patch("bot.inline_search.search_youtube", AsyncMock(return_value=found)) as search:
+            await handle_yt_query(event, self.ctx, "demo")
+        search.assert_awaited_once_with("demo", limit=5)
+        yt_results = event.answer.await_args.args[0]
+        self.assertEqual(len(yt_results), 1)
+        self.assertEqual(yt_results[0].args[0], "Demo video")
+        self.assertEqual(yt_results[0].kwargs["description"], "1m 5s")
+        self.assertIn("https://www.youtube.com/watch?v=abc", yt_results[0].kwargs["text"])
+
+        for query in ("file report", "yt demo song", "info https://youtu.be/x", "menu:0123456789abcdef"):
+            self.assertIsNotNone(re.fullmatch(INLINE_QUERY_PATTERN, query), query)
+
+    async def test_batch_tasks_show_their_batch_label_in_progress(self) -> None:
+        self.ctx.mirror = object()
+        await self.send(Message(".batch\nhttps://youtu.be/one\nhttps://example.com/two.zip", chat_id=42))
+        labels = {task.id: task.batch_label for task in self.queue.get_active_tasks()}
+        self.assertEqual(sorted(labels.values()), ["1/2", "2/2"])
+        status = self.queue.format_status_text()
+        self.assertIn("Batch: `1/2`", status)
+        self.assertIn("Batch: `2/2`", status)
+
+    async def test_status_reactions_are_best_effort(self) -> None:
+        sent = []
+
+        async def client(request):
+            sent.append(request)
+            return True
+
+        ctx = SimpleNamespace(client=client, owner_id=42)
+        event = SimpleNamespace(id=9, get_input_chat=AsyncMock(return_value="peer"))
+        modules = {
+            "telethon": SimpleNamespace(),
+            "telethon.tl": SimpleNamespace(),
+            "telethon.tl.functions": SimpleNamespace(),
+            "telethon.tl.functions.messages": SimpleNamespace(SendReactionRequest=lambda **kwargs: kwargs),
+            "telethon.tl.types": SimpleNamespace(ReactionEmoji=lambda **kwargs: kwargs),
+        }
+        with patch.dict(sys.modules, modules):
+            await set_message_reaction(ctx, event, "✅")
+        self.assertEqual(sent[0]["msg_id"], 9)
+        self.assertEqual(sent[0]["peer"], "peer")
+        self.assertEqual(sent[0]["reaction"], [{"emoticon": "✅"}])
+        await set_message_reaction(SimpleNamespace(client=None, owner_id=42), event, "❌")

@@ -63,6 +63,7 @@ from .ytdl import (
     inspect_metadata,
     is_explicit_playlist_url,
     is_youtube_url,
+    is_ytdlp_url,
     media_duration,
     parse_resolution,
 )
@@ -137,6 +138,11 @@ class DelegatedCommand:
             else:
                 await self._response.edit(text, link_preview=False)
 
+    async def reply(self, *args: Any, **kwargs: Any) -> Any:
+        # Keep the delegated scope when a handler replies and uses the reply as a target.
+        reply = await self.origin.reply(*args, **kwargs)
+        return DelegatedCommand(reply, self.scope)
+
 
 def delegated_task_scope(event: Any) -> TaskScope | None:
     return event.scope if isinstance(event, DelegatedCommand) else None
@@ -173,6 +179,25 @@ async def safe_edit(target: Any, text: str) -> bool:
         except Exception:
             logger.exception("Could not edit the message.")
             return False
+
+
+async def set_message_reaction(ctx: AppContext, event: Any, emoji: str) -> None:
+    """Put a status emoji on a command message. Failures are ignored."""
+    client = ctx.client
+    message_id = getattr(event, "id", None)
+    get_input_chat = getattr(event, "get_input_chat", None)
+    if client is None or not callable(client) or not isinstance(message_id, int) or not callable(get_input_chat):
+        return
+    try:
+        from telethon.tl.functions.messages import SendReactionRequest
+        from telethon.tl.types import ReactionEmoji
+
+        peer = await get_input_chat()
+        await client(SendReactionRequest(
+            peer=peer, msg_id=message_id, reaction=[ReactionEmoji(emoticon=emoji)],
+        ))
+    except Exception as exc:
+        logger.debug("Could not set a message reaction (%s).", type(exc).__name__)
 
 
 def owns_command_message(event: Any, ctx: AppContext) -> bool:
@@ -255,6 +280,7 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
             f"`{p}grab` — Reply to a message to pick a URL or download its attachment\n"
             f"`{p}files <id> [folder <number>] [page]` — Browse folders and files in a magnet download\n"
             f"`{p}select <id> <1,3-5|all>` — Select magnet files and start downloading\n"
+            f"`{p}upload <filename|folder>` — Upload an existing file or folder from DOWNLOAD_DIR\n"
             f"`{p}ls [keyword] [--sort name|size|date] [--page N]` — Search and sort downloaded files\n"
             f"`{p}del <filename|all>` — Delete files from the download folder",
         ),
@@ -381,6 +407,7 @@ def _make_reporter(task: TaskRecord, event: Any) -> ProgressReporter:
         event,
         safe_edit,
         on_snapshot=_on_snap,
+        batch=task.batch_label,
     )
 
 
@@ -476,6 +503,7 @@ async def deliver_upload(
 
 async def handle_yt(
     event: Any, args: str, ctx: AppContext, *, audio_only: bool, menu: MenuClick | None = None,
+    batch_label: str | None = None,
 ) -> TaskRecord | None:
     """Handle the .yt and .ytaudio commands."""
     if ctx.queue is None:
@@ -548,7 +576,7 @@ async def handle_yt(
         return DownloadOutput(out_path)
 
     return await submit_download(
-        event, ctx, DownloadRequest(kind, url, download_format, retry_cmd),
+        event, ctx, DownloadRequest(kind, url, download_format, retry_cmd, batch_label=batch_label),
         fetch, partial(deliver_upload, ctx), mode=mode, menu=menu,
     )
 
@@ -577,7 +605,10 @@ async def _download_torrent(torrent: tuple[Any, str] | None) -> tuple[bytes, str
     return bytes(data), name
 
 
-async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuClick | None = None) -> TaskRecord | None:
+async def handle_mirror(
+    event: Any, args: str, ctx: AppContext, *, menu: MenuClick | None = None,
+    batch_label: str | None = None,
+) -> TaskRecord | None:
     """Handle .mirror with a URL, a magnet link, or a reply to a .torrent file."""
     if ctx.queue is None or ctx.mirror is None:
         await safe_edit(event, "Mirroring requires aria2 and an active task queue.")
@@ -624,7 +655,7 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuCli
                 view = get_magnet_page(selection, 0, 1)
                 message = format_magnet_page(task.id, selection, view, prefix=prefix)
                 username = ctx.magnet_menu_username
-                if not delegated and ctx.client is not None and username:
+                if ctx.client is not None and username:
                     try:
                         await asyncio.wait_for(
                             send_inline_menu(ctx.client, username, reporter.target, f"magnet:{task.id}"), timeout=10
@@ -659,7 +690,7 @@ async def handle_mirror(event: Any, args: str, ctx: AppContext, *, menu: MenuCli
         return DownloadOutput(out_path, selected_paths if is_magnet else None)
 
     return await submit_download(
-        event, ctx, DownloadRequest("mirror", source_label, download_format, uri or None),
+        event, ctx, DownloadRequest("mirror", source_label, download_format, uri or None, batch_label=batch_label),
         fetch, partial(deliver_upload, ctx), mode=mode, menu=menu,
     )
 
@@ -900,7 +931,7 @@ async def handle_info(event: Any, args: str, ctx: AppContext) -> None:
 
     text = format_media_info(metadata)
     menu = None
-    if not delegated and ctx.client is not None and ctx.magnet_menu_username and ctx.queue is not None:
+    if ctx.client is not None and ctx.magnet_menu_username and ctx.queue is not None:
         from .download_menus import open_media_menu
 
         menu = await open_media_menu(event, ctx, url, text, available_video_heights(metadata))
@@ -1016,10 +1047,11 @@ async def handle_batch(event: Any, args: str, ctx: AppContext) -> int | None:
             continue
 
         try:
+            batch_label = f"{index}/{len(urls)}"
             if youtube:
-                task = await handle_yt(progress_message, url, ctx, audio_only=False)
+                task = await handle_yt(progress_message, url, ctx, audio_only=False, batch_label=batch_label)
             else:
-                task = await handle_mirror(progress_message, url, ctx)
+                task = await handle_mirror(progress_message, url, ctx, batch_label=batch_label)
         except Exception:
             logger.exception("Could not prepare a batch task for URL %d.", index)
             await safe_edit(progress_message, f"Could not queue URL {index}.")
@@ -1210,7 +1242,8 @@ async def handle_link(
         return None
 
     use_youtube = torrent_bytes is None and is_youtube_url(raw)
-    check_download_page = mega is None and not use_youtube and _is_http_url(raw)
+    use_ytdlp = torrent_bytes is None and is_ytdlp_url(raw)
+    check_download_page = mega is None and not use_ytdlp and _is_http_url(raw)
 
     async def can_reuse(output: DownloadOutput) -> bool:
         try:
@@ -1228,12 +1261,12 @@ async def handle_link(
             path = await download_mega_file(mega, folder, reporter, task.cancel_event)
             return resolve_task_output(path, folder)
 
-        source = LinkSource(raw, media=use_youtube)
+        source = LinkSource(raw, media=use_ytdlp)
         if check_download_page:
             await reporter.update(ProgressSnapshot(stage="checking download URL", filename="Link"))
             source = await resolve_http_source(raw)
 
-        use_task_folder = not use_youtube and (fresh or source.media or source.url != raw)
+        use_task_folder = not use_ytdlp and (fresh or source.media or source.url != raw)
         download_dir = (
             create_task_download_dir(ctx, task, "download") if use_task_folder else ctx.config.download_dir
         )
@@ -1253,7 +1286,7 @@ async def handle_link(
                     referer=source.referer,
                 )
             except (OSError, YtdlError) as exc:
-                if use_youtube:
+                if use_ytdlp:
                     raise
                 raise LinkSourceError("Could not download media from this page. Try a direct file URL.") from exc
         else:
@@ -1283,7 +1316,7 @@ async def handle_link(
     ) -> str:
         return await deliver_links(reporter.target, ctx, output, ttl_hours, share=share)
 
-    download_format = "mega-file" if mega is not None else (f"video:{DEFAULT_MAX_RESOLUTION}" if use_youtube else "file")
+    download_format = "mega-file" if mega is not None else (f"video:{DEFAULT_MAX_RESOLUTION}" if use_ytdlp else "file")
     retry_cmd = f"{raw} --ttl {ttl_arg}" if ttl_arg is not None else raw
     return await submit_download(
         event, ctx, DownloadRequest(
@@ -1291,6 +1324,46 @@ async def handle_link(
             can_reuse=can_reuse if check_download_page else None,
         ),
         fetch, deliver, mode=mode, menu=menu,
+    )
+
+
+async def handle_upload(event: Any, args: str, ctx: AppContext) -> TaskRecord | None:
+    """Upload a file or folder that already exists in DOWNLOAD_DIR."""
+    if ctx.queue is None:
+        await safe_edit(event, "The task queue is unavailable.")
+        return
+
+    prefix = ctx.config.cmd_prefix
+    raw = args.strip()
+    if len(raw) >= 2 and raw[0] in "\"'" and raw[-1] == raw[0]:
+        raw = raw[1:-1]
+    if not raw:
+        await safe_edit(event, f"Use `{prefix}upload <filename|folder>`.")
+        return
+
+    target = resolve_safe_download_path(ctx.config.download_dir, raw)
+    if target is None or not target.exists():
+        await safe_edit(event, f"`{raw}` was not found in `{ctx.config.download_dir}`.")
+        return
+    if target.is_dir() and not any(
+        path.is_file() and not path.name.endswith(".aria2") for path in target.rglob("*")
+    ):
+        await safe_edit(event, f"Folder `{target.name}` has no files to upload.")
+        return
+
+    async def fetch(task: TaskRecord, reporter: ProgressReporter, _fresh: bool) -> DownloadOutput:
+        if not target.exists():
+            raise FileNotFoundError(f"`{raw}` was removed before the upload started.")
+        return DownloadOutput(target)
+
+    async def deliver(
+        task: TaskRecord, reporter: ProgressReporter, output: DownloadOutput, _reused: bool,
+    ) -> str:
+        # Keep the existing local copy. AUTO_DELETE applies to new downloads only.
+        return await deliver_upload(ctx, task, reporter, output, True)
+
+    return await submit_download(
+        event, ctx, DownloadRequest("upload", raw, retry_cmd=raw), fetch, deliver,
     )
 
 
@@ -1489,6 +1562,8 @@ async def handle_retry(event: Any, args: str, ctx: AppContext) -> TaskRecord | N
         return await handle_mirror(event, retry_cmd, ctx)
     if kind == "link":
         return await handle_link(event, retry_cmd, ctx)
+    if kind == "upload":
+        return await handle_upload(event, retry_cmd, ctx)
     await safe_edit(event, f"Task type `{kind}` does not support retries.")
     return None
 
@@ -1525,11 +1600,14 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
 
         await handle_grab(event, args, ctx)
         return True
-    if owner and ctx.client is not None and ctx.magnet_menu_username:
+    if ctx.client is not None and ctx.magnet_menu_username:
         from .command_menus import open_command_menu
         from .download_menus import open_download_menu
 
-        if await open_command_menu(event, ctx, cmd, args) or await open_download_menu(event, ctx, cmd, args):
+        if owner:
+            if await open_command_menu(event, ctx, cmd, args) or await open_download_menu(event, ctx, cmd, args):
+                return True
+        elif cmd in {"yt", "ytaudio", "mirror"} and await open_download_menu(event, ctx, cmd, args):
             return True
 
     if cmd == "profile":
@@ -1589,6 +1667,9 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         return True
     if cmd == "del":
         await handle_del(event, args, ctx)
+        return True
+    if cmd == "upload":
+        await handle_upload(event, args, ctx)
         return True
     if cmd == "link":
         await handle_link(event, args, ctx)
