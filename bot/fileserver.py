@@ -305,6 +305,7 @@ class FileServer:
         self.port = port
         self.public_base_url = public_base_url.rstrip("/")
         self.ttl_hours = ttl_hours
+        self.on_download: Any = None
         self._runner: Any = None
         self._site: Any = None
         self._cleanup_task: asyncio.Task[None] | None = None
@@ -410,4 +411,26 @@ class FileServer:
                 remaining -= len(chunk)
 
         await response.write_eof()
+        await self._notify_download(request, token, file_path, file_size, status_code, range_header)
         return response
+
+    async def _notify_download(
+        self, request: Any, token: str, file_path: Path, file_size: int,
+        status_code: int, range_header: str | None,
+    ) -> None:
+        callback = self.on_download
+        if callback is None:
+            return
+        info = {
+            "token": token,
+            "filename": file_path.name,
+            "size": file_size,
+            "status": status_code,
+            "remote": getattr(request, "remote", "") or "",
+            "user_agent": (request.headers.get("User-Agent") or "")[:120],
+            "range": range_header or "",
+        }
+        try:
+            await callback(info)
+        except Exception as exc:
+            logger.debug("Could not report a link download (%s).", type(exc).__name__)

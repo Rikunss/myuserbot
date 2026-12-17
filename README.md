@@ -63,6 +63,7 @@ Run the start command from the project folder and sign in when prompted. Send `.
 | `.link <url or filename> [--ttl 2h] [--share] [--once\|--max N]` | Create an expiring link from a file URL, download page, MEGA share, or local file. Limit its downloads with `--once` or `--max N`. |
 | `.links`, `.unlink <id>` | List or revoke direct links. |
 | `.update [status]`, `.backup <passphrase>`, `.restore <passphrase>` | Pull updates from git, or back up and restore the state files. |
+| `.setlog [off\|status]` | Send detailed bot activity logs to the current chat. Works in any chat. |
 | `.sys`, `.ping`, `.speedtest`, `.logs`, `.restart` | Check or manage the userbot. |
 | `.profile` | Show the signed-in account's profile or the profile of a replied-to sender. |
 
@@ -71,6 +72,10 @@ For magnets with text controls, use `.files <id> [folder <number>] [page]` to br
 To delete several downloads, open `.menu` → **Files** → **Select multiple**. Mark files or folders across pages, then choose **Delete selected** and confirm.
 
 For an HTTP download page, `.link` checks public file links and embedded media, then tries yt-dlp if the page offers no usable file link. It prefers marked download links when several files are available. For a page that requires browser interaction, supply a direct file URL or link to a file already in `DOWNLOAD_DIR`.
+
+### Activity log
+
+Send `.setlog` in any private chat, group, or channel where the userbot can post. Every activity then goes to that chat with the day and time (`Senin, 07-12-2026 14:30:05`), the user name, username, and ID, the role (Owner or delegated user), the chat name, type, and ID, the command text and arguments, the detail, and the status. The log includes commands from allowed users, denied commands, queued tasks, finished, failed, or cancelled tasks, direct-link downloads, and bot start and stop events. The setting is saved in the state database and stays after a restart. Use `.setlog status` to check the target chat, and `.setlog off` to stop the activity log. Only the owner can use `.setlog`. The same events also go to the bot log file.
 
 ### Media previews
 

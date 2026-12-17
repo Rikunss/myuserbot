@@ -113,6 +113,8 @@ class AppContext:
     inline_info_lookup: asyncio.Task[dict] | None = None
     pending_progress_deletions: set[asyncio.Task[None]] = field(default_factory=set)
     pending_menu_expirations: set[asyncio.Task[None]] = field(default_factory=set)
+    log_chat_id: int | None = None
+    activity_cache: dict[int, str] = field(default_factory=dict)
     command_grants: CommandGrants = field(init=False)
 
     def __post_init__(self) -> None:
@@ -263,6 +265,7 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
             f"`{p}sys` — Show system, storage, CPU, RAM, battery, and service information\n"
             f"`{p}speedtest` — Test internet latency, download speed, and upload speed\n"
             f"`{p}logs [count]` — Show the latest log lines (default 20)\n"
+            f"`{p}setlog [off|status]` — Send detailed bot activity logs to the current chat\n"
             f"`{p}update [status]` — Pull updates from git and restart after a compile check\n"
             f"`{p}backup <passphrase>` — Send an encrypted state backup to Saved Messages\n"
             f"`{p}restore <passphrase>` — Reply to a backup file to restore it on next restart\n"
@@ -1704,9 +1707,23 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
             or not isinstance(chat_id, int)
             or not ctx.command_grants.allowed(sender_id, cmd)
         ):
+            from .activity_log import log_command
+
+            await log_command(event, ctx, cmd, args, allowed=False, role="Pengguna tanpa akses")
             return False
         event = DelegatedCommand(event, TaskScope(sender_id, chat_id))
 
+    from .activity_log import log_command
+
+    await log_command(
+        event, ctx, cmd, args, allowed=True, role="Owner" if owner else "Pengguna delegasi",
+    )
+
+    if owner and cmd == "setlog":
+        from .activity_log import handle_setlog
+
+        await handle_setlog(event, args, ctx)
+        return True
     if owner and cmd in {"grant", "revoke", "access"}:
         await handle_access(event, cmd, args, ctx)
         return True

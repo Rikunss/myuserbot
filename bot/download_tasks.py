@@ -286,12 +286,18 @@ async def submit_download(
             cleanup.add_done_callback(ctx.pending_progress_deletions.discard)
         else:
             await safe_edit(event, summary)
+        from .activity_log import log_task_finished
+
+        await log_task_finished(ctx, event, task, summary)
 
     task = queue.submit(
         request.kind, request.source, runner, on_finish=on_finish,
         retry_cmd=request.retry_cmd, download_format=download_format,
         batch_label=request.batch_label, scope=scope,
     )
+    from .activity_log import log_task_queued
+
+    await log_task_queued(ctx, event, task)
     await set_message_reaction(ctx, event, "👀")
     verb = "Queued reuse task" if output is not None else "Queued task"
     await safe_edit(event, f"{verb} `{task.id}` (`{request.kind}`).")

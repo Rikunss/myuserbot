@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 
+from .activity_log import code_value, load_log_chat, log_activity
 from .auth import resolve_owner_id
 from .backup import apply_pending_restore
 from .config import Config, ConfigError, ensure_not_root, resolve_aria2_secret, setup_logging
@@ -18,6 +19,7 @@ from .handlers import AppContext, dispatch_message, resume_interrupted_tasks
 from .inline_bot import start_inline_bot
 from .mirror import Aria2Client
 from .queue import TaskQueue
+from .storage import format_bytes
 
 
 async def run_bot() -> int:
@@ -112,6 +114,24 @@ async def run_bot() -> int:
         fileserver=fileserver,
         stop_event=stop_event,
     )
+    ctx.log_chat_id = load_log_chat(config.db_path)
+
+    async def _log_link_download(info: dict) -> None:
+        detail = (
+            f"File: {code_value(info.get('filename'), 100)}"
+            f" · Ukuran: `{format_bytes(int(info.get('size') or 0))}`"
+            f" · HTTP `{info.get('status')}`"
+            f" · Remote: {code_value(info.get('remote') or '-', 60)}"
+        )
+        if info.get("range"):
+            detail += f" · Range: {code_value(info.get('range'), 40)}"
+        if info.get("user_agent"):
+            detail += f" · Agen: {code_value(info.get('user_agent'), 80)}"
+        await log_activity(
+            ctx, action="Unduhan lewat link langsung", detail=detail, status="berhasil",
+        )
+
+    fileserver.on_download = _log_link_download
 
     @client.on(events.NewMessage())
     async def _on_new_message(event: events.NewMessage.Event) -> None:
@@ -136,6 +156,16 @@ async def run_bot() -> int:
         resumed = await resume_interrupted_tasks(ctx)
         if resumed:
             logger.info("Queued %d interrupted tasks again after the restart.", resumed)
+        await log_activity(
+            ctx,
+            action="Bot dimulai",
+            detail=(
+                f"Prefix {code_value(config.cmd_prefix, 10)}"
+                f" · Akun: `{me.id}` · Tugas dilanjutkan: `{resumed}`"
+                f" · Antrean aktif: `{len(queue.get_active_tasks())}`"
+            ),
+            status="berhasil",
+        )
         done, pending = await asyncio.wait(
             {client_task, stop_task},
             return_when=asyncio.FIRST_COMPLETED,
@@ -144,6 +174,12 @@ async def run_bot() -> int:
             task.cancel()
         if stop_task in done:
             logger.info("Received a stop signal. Shutting down the userbot...")
+            await log_activity(
+                ctx,
+                action="Bot berhenti",
+                detail="Restart diminta." if ctx.restart_requested else "Menerima sinyal berhenti.",
+                status="berhasil",
+            )
             await client.disconnect()
     finally:
         await queue.stop()

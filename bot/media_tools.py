@@ -200,8 +200,14 @@ async def _queue_media_tool(event: Any, args: str, ctx: Any, mode: str) -> Any:
         elif task.status == "failed":
             await set_message_reaction(ctx, event, "❌")
         await safe_edit(event, summary)
+        from .activity_log import log_task_finished
+
+        await log_task_finished(ctx, event, task, summary)
 
     task = queue.submit(tool, raw, runner, on_finish=on_finish)
+    from .activity_log import log_task_queued
+
+    await log_task_queued(ctx, event, task)
     await set_message_reaction(ctx, event, "👀")
     await safe_edit(event, f"Queued {tool} task `{task.id}` for `{_clip(source.name, 80)}`.")
     return task
