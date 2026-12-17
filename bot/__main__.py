@@ -11,9 +11,10 @@ import time
 from pathlib import Path
 
 from .auth import resolve_owner_id
+from .backup import apply_pending_restore
 from .config import Config, ConfigError, ensure_not_root, resolve_aria2_secret, setup_logging
 from .fileserver import FileServer, LinkStore
-from .handlers import AppContext, dispatch_message
+from .handlers import AppContext, dispatch_message, resume_interrupted_tasks
 from .inline_bot import start_inline_bot
 from .mirror import Aria2Client
 from .queue import TaskQueue
@@ -44,6 +45,10 @@ async def run_bot() -> int:
             "Could not create DOWNLOAD_DIR at %s (%s).", config.download_dir, exc
         )
 
+    restored = apply_pending_restore(config)
+    if restored:
+        logger.info("Restored backup files: %s", ", ".join(restored))
+
     try:
         from telethon import TelegramClient, events
     except ImportError:
@@ -54,6 +59,7 @@ async def run_bot() -> int:
         db_path=config.db_path,
         temp_root=config.temp_dir,
         max_concurrent=config.max_concurrent,
+        max_user_concurrent=config.max_user_concurrent,
         history_keep_days=config.history_keep_days,
     )
     recovered = await queue.start()
@@ -68,7 +74,10 @@ async def run_bot() -> int:
         conf_path=aria2_conf if aria2_conf.is_file() else None,
     )
 
-    link_store = LinkStore(db_path=config.db_path, download_dir=config.download_dir)
+    link_store = LinkStore(
+        db_path=config.db_path, download_dir=config.download_dir,
+        auto_delete_files=config.auto_delete_links,
+    )
     fileserver = FileServer(
         store=link_store,
         port=config.http_port,
@@ -124,6 +133,9 @@ async def run_bot() -> int:
     stop_task = asyncio.create_task(stop_event.wait())
     try:
         await start_inline_bot(ctx)
+        resumed = await resume_interrupted_tasks(ctx)
+        if resumed:
+            logger.info("Queued %d interrupted tasks again after the restart.", resumed)
         done, pending = await asyncio.wait(
             {client_task, stop_task},
             return_when=asyncio.FIRST_COMPLETED,

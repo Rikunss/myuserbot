@@ -24,14 +24,30 @@ async def handle_file_query(event: Any, ctx: AppContext, keyword: str) -> None:
     if event.sender_id != (ctx.self_id or ctx.owner_id):
         await event.answer([], cache_time=0, private=True)
         return
+    from .preview import inline_preview_media
+
     entries, _info = list_downloads(ctx.config.download_dir, query=keyword)
+    photo_builder = getattr(event.builder, "photo", None)
     results = []
     for name, size, is_dir in entries[:FILE_RESULT_LIMIT]:
         label = f"{name}/" if is_dir else name
+        text = f"`{_display(label, 120)}` — `{format_bytes(size)}`"
+        photo = None
+        if not is_dir:
+            try:
+                photo = await inline_preview_media(ctx, ctx.config.download_dir / name)
+            except Exception:
+                photo = None
+        if photo is not None and callable(photo_builder):
+            try:
+                results.append(await photo_builder(str(photo), text=text, link_preview=False))
+                continue
+            except Exception:
+                pass
         results.append(event.builder.article(
             _display(label, 80),
             description=format_bytes(size),
-            text=f"`{_display(label, 120)}` — `{format_bytes(size)}`",
+            text=text,
             link_preview=False,
         ))
     await event.answer(results, cache_time=0, private=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from asyncio import to_thread
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -231,14 +232,33 @@ async def submit_download(
 
     async def runner(task: TaskRecord) -> str:
         reporter = _make_reporter(task, event)
+        duplicate_reused = False
         if output is None:
             result = await fetch(task, reporter, mode == "fresh")
+            if (
+                mode != "fresh" and download_format is not None
+                and request.kind in {"yt", "ytaudio", "mirror"}
+                and result.selected_files is None and result.path.is_file()
+            ):
+                from .duplicates import find_duplicate_file
+
+                existing = await to_thread(
+                    find_duplicate_file, result.path, ctx.config.download_dir, ctx.config.db_path,
+                )
+                if existing is not None:
+                    try:
+                        if result.path.resolve() != existing.resolve():
+                            result.path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    result = DownloadOutput(existing)
+                    duplicate_reused = True
         else:
             result = _resolve(retained, ctx.config.download_dir) if retained is not None else None
             if result is None:
                 raise ValueError("The saved copy changed or was removed before the task started.")
         saved = _remember(result, ctx.config.download_dir) if download_format is not None else None
-        summary = await deliver(task, reporter, result, output is not None)
+        summary = await deliver(task, reporter, result, output is not None or duplicate_reused)
         if saved is not None and _resolve(saved, ctx.config.download_dir) is not None:
             task.download_output = saved
         return summary

@@ -689,10 +689,14 @@ async def _show_file(click: MenuClick, *, name: str, back: MenuAction) -> None:
     if path is None:
         await click.show(MenuPage("This item is no longer available.", [[("Back", back)]]))
         return
-    rows: list[list[MenuButton]] = [[
+    first_row: list[MenuButton] = []
+    if path.is_file():
+        first_row.append(("Preview", partial(_preview_local, name=name, back=back)))
+    first_row.extend([
         ("Upload to Telegram", partial(_upload_local, name=name, back=back)),
         ("Info", partial(_show_file_info, name=name, back=back)),
-    ]]
+    ])
+    rows: list[list[MenuButton]] = [first_row]
     secondary: list[MenuButton] = [("Delete", partial(_confirm_delete, name=name, back=back))]
     if click.ctx.fileserver is not None:
         secondary.insert(0, ("Create direct link", partial(_choose_local_expiry, path=path, back=back)))
@@ -712,6 +716,16 @@ async def _upload_local(click: MenuClick, *, name: str, back: MenuAction) -> Non
         f"Queued upload `{task.id}`. Follow its progress in this chat.",
         [[("View task", partial(show_task, task_id=task.id))], [("Back", back)]],
     ))
+
+
+async def _preview_local(click: MenuClick, *, name: str, back: MenuAction) -> None:
+    from .preview import preview_page
+
+    path = _get_file(click.ctx, name)
+    if path is None or not path.is_file():
+        await click.show(MenuPage("This item is no longer available.", [[("Back", back)]]))
+        return
+    await click.show(await preview_page(click.ctx, path, back=back))
 
 
 async def _show_file_info(click: MenuClick, *, name: str, back: MenuAction) -> None:
@@ -863,7 +877,7 @@ async def _create_local_link(click: MenuClick, *, path: Path, ttl: str | None, b
     await click.show(MenuPage("Creating the direct link..."))
     fileserver = click.ctx.fileserver
     assert fileserver is not None
-    _, ttl_hours, _, _ = _parse_link_args(f"--ttl {ttl}" if ttl else "", fileserver.ttl_hours)
+    _, ttl_hours, _, _, _ = _parse_link_args(f"--ttl {ttl}" if ttl else "", fileserver.ttl_hours)
     try:
         root = click.ctx.config.download_dir.resolve()
         if _get_file(click.ctx, str(path.relative_to(root))) != path:
@@ -917,6 +931,9 @@ async def _show_link(click: MenuClick, *, entry: LinkEntry, page: int) -> None:
     back = partial(_show_links, page=page)
     url = _active_link_url(click.ctx, entry)
     lines = [f"**Direct link**\n`{display_name(entry.filename)}`", f"Remaining {_time_left(entry)}"]
+    if entry.max_downloads is not None:
+        left = max(0, entry.max_downloads - entry.downloads)
+        lines.append(f"Remaining downloads: `{left}`")
     rows = []
     if url is None:
         lines.append("The file or link is unavailable.")

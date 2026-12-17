@@ -19,6 +19,7 @@ from .download_tasks import (
     submit_download,
 )
 from .handlers import (
+    MAX_BATCH_URLS,
     AppContext,
     _is_http_url,
     _parse_link_args,
@@ -185,8 +186,8 @@ async def _queue_attachment(
             await safe_edit(event, "The file server is unavailable.")
             return None
         try:
-            source, ttl_hours, _, share = _parse_link_args(options, ctx.fileserver.ttl_hours)
-            if source:
+            source, ttl_hours, _, share, max_downloads = _parse_link_args(options, ctx.fileserver.ttl_hours)
+            if source or max_downloads is not None:
                 raise ValueError("Use `--ttl` and `--share` for attachment links.")
         except ValueError as exc:
             await safe_edit(event, str(exc))
@@ -262,6 +263,36 @@ async def handle_grab(event: Any, args: str, ctx: AppContext) -> None:
         return
 
     args, mode = parse_download_mode(args)
+    if args.strip().lower() == "all":
+        unique = list(dict.fromkeys(url for url, _ in urls))
+        if not unique:
+            await command_feedback(event, ctx, "This message has no supported URLs.")
+            return
+        selected = unique[:MAX_BATCH_URLS]
+        queued = 0
+        skipped: list[str] = []
+        for url in selected:
+            if is_youtube_url(url) and is_explicit_playlist_url(url):
+                skipped.append("playlist URL")
+                continue
+            if not is_youtube_url(url) and ctx.mirror is None:
+                skipped.append("aria2 unavailable")
+                continue
+            progress = await event.reply("Preparing download...")
+            command_args = f"{url} --{mode}".strip() if mode != "ask" else url
+            if is_youtube_url(url):
+                task = await handle_yt(progress, command_args, ctx, audio_only=False)
+            else:
+                task = await handle_mirror(progress, command_args, ctx)
+            if task is not None:
+                queued += 1
+        notice = f"Queued {queued} of {len(unique)} links."
+        if len(unique) > len(selected):
+            notice += f" Only the first {MAX_BATCH_URLS} links were queued."
+        if skipped:
+            notice += f" Skipped: {', '.join(skipped)}."
+        await safe_edit(event, notice)
+        return
     if not args:
         if await open_inline_menu(event, ctx, _source_page(reply, urls, file, 1)):
             return

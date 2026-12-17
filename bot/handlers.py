@@ -263,6 +263,9 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
             f"`{p}sys` — Show system, storage, CPU, RAM, battery, and service information\n"
             f"`{p}speedtest` — Test internet latency, download speed, and upload speed\n"
             f"`{p}logs [count]` — Show the latest log lines (default 20)\n"
+            f"`{p}update [status]` — Pull updates from git and restart after a compile check\n"
+            f"`{p}backup <passphrase>` — Send an encrypted state backup to Saved Messages\n"
+            f"`{p}restore <passphrase>` — Reply to a backup file to restore it on next restart\n"
             f"`{p}restart` — Restart the userbot cleanly",
         ),
         "media": (
@@ -273,14 +276,21 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
             f"  Try `{p}ytaudio https://youtu.be/xxxx mp3`\n"
             f"`{p}info <url>` — Show the thumbnail, title, duration, and video resolution\n"
             f"`{p}cookie <NAME=value>` — Update YouTube cookies from Saved Messages\n"
-            f"`{p}menuimage [clear]` — Set or clear the .menu photo/GIF from Saved Messages",
+            f"`{p}menuimage [clear]` — Set or clear the .menu photo/GIF from Saved Messages\n"
+            f"`{p}compress <file> [crf 18-35]` — Compress a video in DOWNLOAD_DIR with ffmpeg\n"
+            f"`{p}convert <file> mp3` — Extract audio from a video or audio file as MP3\n"
+            f"`{p}preview <file|folder>` — Show a photo/video preview or send a folder album\n"
+            f"`{p}thumb <file> [seconds]` — Save a JPEG thumbnail or a short preview clip",
         ),
         "mirror": (
             "Mirror & Storage",
             f"`{p}mirror <url|magnet>` — Download with aria2, or reply to a `.torrent` file\n"
-            f"`{p}grab` — Reply to a message to pick a URL or download its attachment\n"
+            f"`{p}grab [all]` — Reply to a message to pick a URL, download its attachment, or queue all links\n"
+            f"`{p}dupes` — Show files in DOWNLOAD_DIR with identical content\n"
             f"`{p}files <id> [folder <number>] [page]` — Browse folders and files in a magnet download\n"
             f"`{p}select <id> <1,3-5|all>` — Select magnet files and start downloading\n"
+            f"`{p}peek` — Reply to a Telegram media to show its details and saved copy\n"
+            f"`{p}peek <chat> [count]` — Preview recent photos and videos in a chat you can access\n"
             f"`{p}upload <filename|folder>` — Upload an existing file or folder from DOWNLOAD_DIR\n"
             f"`{p}ls [keyword] [--sort name|size|date] [--page N]` — Search and sort downloaded files\n"
             f"`{p}del <filename|all>` — Delete files from the download folder",
@@ -295,7 +305,7 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
         ),
         "links": (
             "Direct Links",
-            f"`{p}link [url|filename] [--ttl 2h] [--share]` — Create or explicitly share a direct link\n"
+            f"`{p}link [url|filename] [--ttl 2h] [--share] [--once|--max N]` — Create or share a direct link\n"
             f"`{p}links [page]` — Show active direct links and their remaining time\n"
             f"`{p}unlink <id>` — Revoke a direct link",
         ),
@@ -390,6 +400,9 @@ async def format_system_status(ctx: AppContext) -> str:
     lines.append(
         f"• Services: Tasks `{running_count}` running / `{queued_count}` queued | "
         f"aria2: `{aria_state}` | FileServer: `{fs_state}`"
+    )
+    lines.append(
+        f"• Queue: concurrency `{ctx.config.max_concurrent}` | per-user `{ctx.config.max_user_concurrent}`"
     )
 
     return "\n".join(lines)
@@ -1069,40 +1082,64 @@ async def handle_batch(event: Any, args: str, ctx: AppContext) -> int | None:
     return queued
 
 
-def _parse_link_args(args: str, default_ttl_hours: float) -> tuple[str, float, str | None, bool]:
+def _parse_link_args(
+    args: str, default_ttl_hours: float,
+) -> tuple[str, float, str | None, bool, int | None]:
     """Parse trailing options while preserving quoted filenames."""
     source = args.strip()
-    share_flag = re.search(r"(?:^|\s)--share$", source)
-    if share_flag is not None:
-        source = source[: share_flag.start()].rstrip()
-    share = share_flag is not None
-    if len(source) >= 2 and source[0] in "\"'" and source[-1] == source[0]:
-        return source[1:-1], default_ttl_hours, None, share
-
-    match = re.search(r"(?:^|\s)--ttl(?:\s+(\S+))?$", source)
-    if match is None:
-        return source, default_ttl_hours, None, share
-
-    ttl_arg = (match.group(1) or "").lower()
-    duration = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([mhd])", ttl_arg)
-    error = "TTL must be a positive duration such as `30m`, `2h`, or `1d`."
-    if duration is None:
-        raise ValueError(error)
-    factor = {"m": 1 / 60, "h": 1, "d": 24}[duration[2]]
-    ttl_hours = float(duration[1]) * factor
-    if ttl_hours <= 0 or not math.isfinite(ttl_hours * 3600):
-        raise ValueError(error)
-
-    source = source[: match.start()].rstrip()
+    share = False
+    ttl_hours = default_ttl_hours
+    ttl_arg: str | None = None
+    max_downloads: int | None = None
+    ttl_error = "TTL must be a positive duration such as `30m`, `2h`, or `1d`."
+    while True:
+        share_match = re.search(r"(?:^|\s)--share$", source)
+        if share_match is not None:
+            share = True
+            source = source[: share_match.start()].rstrip()
+            continue
+        ttl_match = re.search(r"(?:^|\s)--ttl(?:\s+(\S+))?$", source)
+        if ttl_match is not None:
+            ttl_arg = (ttl_match.group(1) or "").lower()
+            duration = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([mhd])", ttl_arg)
+            if duration is None:
+                raise ValueError(ttl_error)
+            factor = {"m": 1 / 60, "h": 1, "d": 24}[duration[2]]
+            ttl_hours = float(duration[1]) * factor
+            if ttl_hours <= 0 or not math.isfinite(ttl_hours * 3600):
+                raise ValueError(ttl_error)
+            source = source[: ttl_match.start()].rstrip()
+            continue
+        once_match = re.search(r"(?:^|\s)--once$", source)
+        if once_match is not None:
+            if max_downloads is not None:
+                raise ValueError("Use either `--once` or `--max N`, not both.")
+            max_downloads = 1
+            source = source[: once_match.start()].rstrip()
+            continue
+        max_match = re.search(r"(?:^|\s)--max(?:\s+(\S+))?$", source)
+        if max_match is not None:
+            if max_downloads is not None:
+                raise ValueError("Use either `--once` or `--max N`, not both.")
+            raw_max = max_match.group(1) or ""
+            if not raw_max.isdecimal() or int(raw_max) < 1:
+                raise ValueError("Set `--max` to a whole number of downloads (1 or more).")
+            max_downloads = int(raw_max)
+            source = source[: max_match.start()].rstrip()
+            continue
+        break
     if len(source) >= 2 and source[0] in "\"'" and source[-1] == source[0]:
         source = source[1:-1]
-    return source, ttl_hours, ttl_arg, share
+    return source, ttl_hours, ttl_arg, share, max_downloads
 
 
 def _format_links_reply(
     entries: list[LinkEntry], fileserver: FileServer, target_name: str, ttl_hours: float
 ) -> str:
     lines = [f"**Direct Link** (`{display_name(target_name)}`)", f"• Valid for `{ttl_hours:g}h`"]
+    limit = entries[0].max_downloads if entries else None
+    if limit is not None:
+        lines.append(f"• Limit: `{limit} download{'s' if limit != 1 else ''}`")
     if not fileserver.public_base_url:
         lines.append("• Using a local URL because `PUBLIC_BASE_URL` is blank in `.env`.")
     chars_left = 3500 - sum(len(line) + 1 for line in lines)
@@ -1121,14 +1158,16 @@ def _format_links_reply(
     return "\n".join(lines)
 
 
-def _create_links_for_target(target_path: Path, fileserver: FileServer, ttl_hours: float) -> list[LinkEntry]:
+def _create_links_for_target(
+    target_path: Path, fileserver: FileServer, ttl_hours: float, *, max_downloads: int | None = None,
+) -> list[LinkEntry]:
     if target_path.is_dir():
         files = sorted(
             (p for p in target_path.rglob("*") if p.is_file() and not p.name.endswith(".aria2")),
             key=lambda p: str(p).lower(),
         )
-        return [fileserver.store.create_link(f, ttl_hours) for f in files]
-    return [fileserver.store.create_link(target_path, ttl_hours)]
+        return [fileserver.store.create_link(f, ttl_hours, max_downloads=max_downloads) for f in files]
+    return [fileserver.store.create_link(target_path, ttl_hours, max_downloads=max_downloads)]
 
 
 async def send_private_links(ctx: AppContext, text: str) -> str:
@@ -1142,13 +1181,14 @@ async def send_private_links(ctx: AppContext, text: str) -> str:
 
 async def deliver_links(
     event: Any, ctx: AppContext, output: DownloadOutput, ttl_hours: float, *, share: bool = False,
+    max_downloads: int | None = None,
 ) -> str:
     fileserver = ctx.fileserver
     assert fileserver is not None
     entries = (
-        [fileserver.store.create_link(path, ttl_hours) for path in output.selected_files]
+        [fileserver.store.create_link(path, ttl_hours, max_downloads=max_downloads) for path in output.selected_files]
         if output.selected_files is not None
-        else _create_links_for_target(output.path, fileserver, ttl_hours)
+        else _create_links_for_target(output.path, fileserver, ttl_hours, max_downloads=max_downloads)
     )
     if not entries:
         return "There are no shareable files in this folder."
@@ -1165,10 +1205,13 @@ async def handle_link(
         await safe_edit(event, "The file server is unavailable.")
         return
 
-    usage = f"Use `{ctx.config.cmd_prefix}link <url|filename> [--ttl 2h] [--share]` or reply to a `.torrent` file."
+    usage = (
+        f"Use `{ctx.config.cmd_prefix}link <url|filename> [--ttl 2h] [--share] [--once|--max N]` "
+        "or reply to a `.torrent` file."
+    )
     args, mode = parse_download_mode(args)
     try:
-        raw, ttl_hours, ttl_arg, share = _parse_link_args(args, ctx.fileserver.ttl_hours)
+        raw, ttl_hours, ttl_arg, share, max_downloads = _parse_link_args(args, ctx.fileserver.ttl_hours)
     except ValueError as exc:
         await safe_edit(event, str(exc))
         return
@@ -1215,7 +1258,9 @@ async def handle_link(
             await safe_edit(event, f"File `{raw}` was not found in `{ctx.config.download_dir}`.")
             return
         try:
-            summary = await deliver_links(event, ctx, DownloadOutput(existing), ttl_hours, share=share)
+            summary = await deliver_links(
+                event, ctx, DownloadOutput(existing), ttl_hours, share=share, max_downloads=max_downloads,
+            )
         except ValueError as exc:
             await safe_edit(event, str(exc))
             return
@@ -1315,10 +1360,16 @@ async def handle_link(
     async def deliver(
         task: TaskRecord, reporter: ProgressReporter, output: DownloadOutput, reused: bool,
     ) -> str:
-        return await deliver_links(reporter.target, ctx, output, ttl_hours, share=share)
+        return await deliver_links(
+            reporter.target, ctx, output, ttl_hours, share=share, max_downloads=max_downloads,
+        )
 
     download_format = "mega-file" if mega is not None else (f"video:{DEFAULT_MAX_RESOLUTION}" if use_ytdlp else "file")
     retry_cmd = f"{raw} --ttl {ttl_arg}" if ttl_arg is not None else raw
+    if max_downloads == 1:
+        retry_cmd = f"{retry_cmd} --once"
+    elif max_downloads is not None:
+        retry_cmd = f"{retry_cmd} --max {max_downloads}"
     return await submit_download(
         event, ctx, DownloadRequest(
             "link", source_label, download_format if remote else None, retry_cmd if remote else None,
@@ -1569,6 +1620,74 @@ async def handle_retry(event: Any, args: str, ctx: AppContext) -> TaskRecord | N
     return None
 
 
+class _ResumeEvent:
+    """Small command context that posts startup resume notices to the owner."""
+
+    def __init__(self, ctx: AppContext) -> None:
+        self.ctx = ctx
+        self.raw_text = ""
+        self.chat_id = ctx.owner_id
+        self.sender_id = ctx.owner_id
+        self.id: Any = None
+        self._message: Any = None
+        self._lock = asyncio.Lock()
+
+    async def get_input_chat(self) -> Any:
+        return self.ctx.owner_id
+
+    async def edit(self, text: str, **_kwargs: Any) -> None:
+        async with self._lock:
+            if self._message is None:
+                client = self.ctx.client
+                if client is None:
+                    return
+                self._message = await client.send_message(self.ctx.owner_id, text, link_preview=False)
+                self.id = getattr(self._message, "id", None)
+            else:
+                await self._message.edit(text)
+
+    async def reply(self, text: str, **kwargs: Any) -> Any:
+        client = self.ctx.client
+        if client is None:
+            raise RuntimeError("The Telegram client is unavailable.")
+        return await client.send_message(self.ctx.owner_id, text, link_preview=False, **kwargs)
+
+    async def delete(self) -> None:
+        message = self._message
+        if message is not None and callable(getattr(message, "delete", None)):
+            await message.delete()
+
+
+async def resume_interrupted_tasks(ctx: AppContext) -> int:
+    """Queue interrupted download tasks again after the userbot restarts."""
+    if ctx.queue is None:
+        return 0
+    rows = ctx.queue.take_resumable_interrupted()
+    resumed = 0
+    for row in rows:
+        kind = str(row.get("kind") or "")
+        retry_cmd = str(row.get("retry_cmd") or "").strip()
+        if not retry_cmd or kind not in {"yt", "ytaudio", "mirror", "link", "upload"}:
+            continue
+        event = _ResumeEvent(ctx)
+        try:
+            if kind in {"yt", "ytaudio"}:
+                task = await handle_yt(event, retry_cmd, ctx, audio_only=(kind == "ytaudio"))
+            elif kind == "mirror":
+                task = await handle_mirror(event, retry_cmd, ctx)
+            elif kind == "link":
+                task = await handle_link(event, retry_cmd, ctx)
+            else:
+                task = await handle_upload(event, retry_cmd, ctx)
+        except Exception:
+            logger.exception("Could not queue interrupted task %s again.", row.get("id"))
+            continue
+        if task is not None:
+            resumed += 1
+            logger.info("Queued interrupted task %s again as task %s.", row.get("id"), task.id)
+    return resumed
+
+
 async def dispatch_message(event: Any, ctx: AppContext) -> bool:
     """Handle commands from the owner and users with the required grant."""
     parsed = parse_command(getattr(event, "raw_text", None), ctx.config.cmd_prefix)
@@ -1595,6 +1714,34 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         from .menu_media import handle_menu_image
 
         await handle_menu_image(event, args, ctx)
+        return True
+    if owner and cmd in {"backup", "restore"}:
+        from .backup import handle_backup, handle_restore
+
+        if cmd == "backup":
+            await handle_backup(event, args, ctx)
+        else:
+            await handle_restore(event, args, ctx)
+        return True
+    if owner and cmd == "update":
+        from .updater import handle_update
+
+        await handle_update(event, args, ctx)
+        return True
+    if owner and cmd == "dupes":
+        from .duplicates import handle_dupes
+
+        await handle_dupes(event, args, ctx)
+        return True
+    if owner and cmd in {"preview", "peek", "thumb"}:
+        from . import preview
+
+        if cmd == "preview":
+            await preview.handle_preview(event, args, ctx)
+        elif cmd == "peek":
+            await preview.handle_peek(event, args, ctx)
+        else:
+            await preview.handle_thumb(event, args, ctx)
         return True
     if cmd == "menu":
         from .command_menus import handle_dashboard
@@ -1676,6 +1823,16 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         return True
     if cmd == "upload":
         await handle_upload(event, args, ctx)
+        return True
+    if cmd == "compress":
+        from .media_tools import handle_compress
+
+        await handle_compress(event, args, ctx)
+        return True
+    if cmd == "convert":
+        from .media_tools import handle_convert
+
+        await handle_convert(event, args, ctx)
         return True
     if cmd == "link":
         await handle_link(event, args, ctx)

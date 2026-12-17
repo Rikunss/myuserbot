@@ -112,6 +112,7 @@ class Config:
     download_dir: Path
     data_dir: Path
     max_concurrent: int
+    max_user_concurrent: int
     upload_limit_mb: int
     auto_delete: bool
     min_free_gb: float
@@ -125,6 +126,7 @@ class Config:
     ytdlp_cookies_file: Path | None = None
     magnet_menu_bot_token: str = ""
     menu_media: str = ""
+    auto_delete_links: bool = True
 
     @property
     def managed_youtube_cookies_file(self) -> Path:
@@ -197,6 +199,9 @@ class Config:
         ytdlp_cookies_file = Path(cookies_raw).expanduser() if cookies_raw else None
 
         max_concurrent = _parse_int(env.get("MAX_CONCURRENT"), 2, "MAX_CONCURRENT", min_value=1)
+        max_user_concurrent = _parse_int(
+            env.get("MAX_USER_CONCURRENT"), 1, "MAX_USER_CONCURRENT", min_value=1
+        )
         upload_limit_mb = _parse_int(
             env.get("UPLOAD_LIMIT_MB"), 2000, "UPLOAD_LIMIT_MB", min_value=1
         )
@@ -232,6 +237,7 @@ class Config:
             download_dir=download_dir,
             data_dir=data_dir,
             max_concurrent=max_concurrent,
+            max_user_concurrent=max_user_concurrent,
             upload_limit_mb=upload_limit_mb,
             auto_delete=auto_delete,
             min_free_gb=min_free_gb,
@@ -245,6 +251,7 @@ class Config:
             ytdlp_cookies_file=ytdlp_cookies_file,
             magnet_menu_bot_token=(env.get("MAGNET_MENU_BOT_TOKEN") or "").strip(),
             menu_media=(env.get("MENU_MEDIA") or "").strip(),
+            auto_delete_links=_parse_bool(env.get("AUTO_DELETE_LINKS"), True, "AUTO_DELETE_LINKS"),
         )
 
 

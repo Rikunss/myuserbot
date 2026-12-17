@@ -51,13 +51,18 @@ Run the start command from the project folder and sign in when prompted. Send `.
 | `.yt <url> [resolution]`, `.ytaudio <url> [mp3]` | Download video or audio. |
 | `.info <url>` | Preview the title, duration, resolution, and thumbnail. |
 | `.mirror <url>` | Mirror an HTTP(S) URL or magnet link. You can also reply to a `.torrent` with `.mirror`. |
-| `.grab` | Reply to a message to download a link or attachment. With text commands, use a choice such as `.grab 1 upload` or `.grab file link`. |
+| `.grab`, `.grab all` | Reply to a message to pick a link or attachment. `.grab all` queues up to 10 links from that message. |
+| `.compress <file> [crf 18-35]`, `.convert <file> mp3` | Compress a video or extract MP3 audio with ffmpeg through the task queue. |
+| `.preview <file\|folder>`, `.thumb <file> [seconds]` | Show a photo/video preview or send a folder album. Save a JPEG thumbnail or a short clip from a video. |
+| `.peek`, `.peek <chat> [count]` | Reply to a Telegram media to show its details and saved copy, or list recent media in a chat you can access. |
+| `.dupes` | List files in `DOWNLOAD_DIR` with identical content. |
 | `.batch` | Queue up to 10 URLs. Put each URL on a new line in the same message. |
 | `.status`, `.cancel <id>`, `.history`, `.retry <id>` | View, cancel, or retry tasks. |
 | `.ls [keyword]`, `.del <filename>` | Browse or delete local downloads. |
 | `.upload <filename or folder>` | Upload an existing file or folder from `DOWNLOAD_DIR`. The local copy is kept. |
-| `.link <url or filename> [--ttl 2h] [--share]` | Create an expiring link from a file URL, download page, MEGA share, or local file. |
+| `.link <url or filename> [--ttl 2h] [--share] [--once\|--max N]` | Create an expiring link from a file URL, download page, MEGA share, or local file. Limit its downloads with `--once` or `--max N`. |
 | `.links`, `.unlink <id>` | List or revoke direct links. |
+| `.update [status]`, `.backup <passphrase>`, `.restore <passphrase>` | Pull updates from git, or back up and restore the state files. |
 | `.sys`, `.ping`, `.speedtest`, `.logs`, `.restart` | Check or manage the userbot. |
 | `.profile` | Show the signed-in account's profile or the profile of a replied-to sender. |
 
@@ -66,6 +71,18 @@ For magnets with text controls, use `.files <id> [folder <number>] [page]` to br
 To delete several downloads, open `.menu` → **Files** → **Select multiple**. Mark files or folders across pages, then choose **Delete selected** and confirm.
 
 For an HTTP download page, `.link` checks public file links and embedded media, then tries yt-dlp if the page offers no usable file link. It prefers marked download links when several files are available. For a page that requires browser interaction, supply a direct file URL or link to a file already in `DOWNLOAD_DIR`.
+
+### Media previews
+
+Use `.preview <file>` or open **Files** → item → **Preview** to see a local file. Photos open as a photo menu with **Upload to Telegram**, **Create direct link**, **Info**, and **Delete** buttons. Videos use a JPEG thumbnail made with ffmpeg. Other files show a text card. `.preview <folder>` sends an album of up to 10 photos and short video clips (3 seconds each). `.thumb <file>` saves a JPEG thumbnail as `<name>.thumb.jpg`, and `.thumb <file> 5` saves a 5-second clip as `<name>.preview.mp4` (1–15 seconds).
+
+Reply to a Telegram photo, video, or file with `.peek` to see its type, size, resolution, duration, and whether a local copy with the same name and size is in `DOWNLOAD_DIR`. This does not download the file. `.peek @chat [count]` lists the latest media in a chat that the userbot account can access, with **Show** buttons that forward a media message to the current chat. Only the owner can use `.preview`, `.peek`, and `.thumb`. Inline `@your_bot file <keyword>` results show photo previews for images and video thumbnails. Video previews and `.thumb` need ffmpeg on `PATH`.
+
+Interrupted tasks are queued again automatically after a restart. Temporary network errors retry with a short delay before the task fails. Owner tasks start before delegated tasks, and `MAX_USER_CONCURRENT` limits how many tasks one delegated user can run at the same time. The queue limits appear in **System**.
+
+When the last direct link for a file expires or reaches `--once` or `--max N`, the local file is deleted. Set `AUTO_DELETE_LINKS=false` to keep files after links end.
+
+When a new download has the same content as an existing file in `DOWNLOAD_DIR` (checked with SHA-256), the new copy is removed and the existing file is used. Run `.dupes` to list duplicate files.
 
 Direct links from shared chats go to the owner's private chat. Use `--share` or **Share here** in `.links` to post a link in the current chat. Set `AUTO_DELETE=false` to keep uploaded files on disk. Append `--reuse` or `--fresh` to a download command when a saved copy is available.
 
@@ -154,6 +171,16 @@ bash scripts/start.sh --install-service
 ```
 
 Reopen Termux and run `sv up userbot`. Use `sv status userbot` to check the service and `sv restart userbot` to reload configuration.
+
+### Backups
+
+Send `.backup <passphrase>` in Saved Messages on the userbot account. The bot sends an encrypted zip file with `state.db` and YouTube cookies to Saved Messages. Backups need `openssl` on `PATH`.
+
+To restore, reply to the backup file in Saved Messages with `.restore <passphrase>`. The files are decoded and applied on the next restart. Send `.restart` to apply them.
+
+### Updates from Telegram
+
+Send `.update status` to see the current branch and commit. Send `.update` to run `git pull --ff-only`, check that the code compiles, and restart. If the compile check fails, the bot does not restart.
 
 ### YouTube cookies
 

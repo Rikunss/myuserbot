@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import shutil
+import socket
 import sqlite3
 import time
 import uuid
@@ -21,6 +23,28 @@ logger = logging.getLogger("userbot.queue")
 ACTIVE_STATUSES = {"queued", "download", "selecting", "processing", "upload"}
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 RESTART_ERROR = "Interrupted by a bot restart."
+RESUMED_ERROR = "Resumed after a bot restart."
+NETWORK_RETRY_DELAYS = (5.0, 15.0)
+_TRANSIENT_ERRNOS = {
+    value
+    for name in (
+        "ENETUNREACH", "EHOSTUNREACH", "ECONNRESET", "ECONNREFUSED",
+        "ETIMEDOUT", "EPIPE", "ENETDOWN", "ECONNABORTED",
+    )
+    if isinstance(value := getattr(errno, name, None), int)
+}
+if isinstance(getattr(socket, "EAI_AGAIN", None), int):
+    _TRANSIENT_ERRNOS.add(socket.EAI_AGAIN)
+
+
+def is_transient_network_error(exc: BaseException) -> bool:
+    """Check whether an error is a temporary network problem worth retrying."""
+    if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError)):
+        return True
+    if isinstance(exc, OSError):
+        return getattr(exc, "errno", None) in _TRANSIENT_ERRNOS
+    module = type(exc).__module__ or ""
+    return module.startswith("aiohttp") and "Client" in type(exc).__name__
 
 CancelHook = Callable[[], Awaitable[None]]
 FinishCallback = Callable[[str], Awaitable[None]]
@@ -61,6 +85,50 @@ class TaskRecord:
 TaskRunner = Callable[[TaskRecord], Awaitable[str]]
 
 
+class _FairQueue:
+    """Pending task list that wakes workers when a runnable task exists."""
+
+    def __init__(self) -> None:
+        self._pending: list[tuple[TaskRecord, TaskRunner]] = []
+        self._unfinished = 0
+        self._done = asyncio.Event()
+        self._done.set()
+        self._changed = asyncio.Event()
+        self._owner: TaskQueue | None = None
+
+    def bind(self, owner: TaskQueue) -> None:
+        self._owner = owner
+
+    def put_nowait(self, item: tuple[TaskRecord, TaskRunner]) -> None:
+        self._pending.append(item)
+        self._unfinished += 1
+        self._done.clear()
+        self._changed.set()
+
+    def task_done(self) -> None:
+        if self._unfinished > 0:
+            self._unfinished -= 1
+        if self._unfinished == 0:
+            self._done.set()
+
+    async def join(self) -> None:
+        await self._done.wait()
+
+    def notify(self) -> None:
+        self._changed.set()
+
+    async def get(self) -> tuple[TaskRecord, TaskRunner]:
+        assert self._owner is not None
+        while True:
+            item = self._owner._pick_pending(self._pending)
+            if item is not None:
+                return item
+            self._changed.clear()
+            if self._owner._pick_pending(self._pending, reserve=False) is not None:
+                continue
+            await self._changed.wait()
+
+
 class TaskQueue:
     """Manage asynchronous tasks and persist their state in SQLite for restart recovery."""
 
@@ -71,13 +139,19 @@ class TaskQueue:
         *,
         max_concurrent: int = 2,
         history_keep_days: int = 30,
+        max_user_concurrent: int = 1,
+        network_retry_delays: tuple[float, ...] = NETWORK_RETRY_DELAYS,
     ) -> None:
         self.db_path = db_path
         self.temp_root = temp_root
         self.max_concurrent = max(1, max_concurrent)
+        self.max_user_concurrent = max(1, max_user_concurrent)
         self.history_keep_days = max(0, history_keep_days)
+        self.network_retry_delays = tuple(max(0.0, float(delay)) for delay in network_retry_delays)
         self._last_prune_at = 0.0
-        self._queue: asyncio.Queue[tuple[TaskRecord, TaskRunner]] = asyncio.Queue()
+        self._queue = _FairQueue()
+        self._queue.bind(self)
+        self._rr_users: list[int] = []
         self._tasks: dict[str, TaskRecord] = {}
         self._workers: list[asyncio.Task[None]] = []
         self._started = False
@@ -96,6 +170,7 @@ class TaskQueue:
     def resume(self) -> None:
         """Let workers take queued tasks again."""
         self._pause_event.set()
+        self._queue.notify()
 
     @contextlib.contextmanager
     def _connect(self):
@@ -168,16 +243,27 @@ class TaskQueue:
             conn.commit()
 
     def recover_interrupted(self) -> int:
-        """Mark interrupted tasks as failed and delete their partial files."""
+        """Mark interrupted tasks as failed; keep partials when the task can resume."""
         self.init_db()
         cleaned = 0
         now = time.time()
+        keep_dirs: set[Path] = set()
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, temp_dir, partial_paths FROM tasks "
+                "SELECT id, temp_dir, partial_paths, retry_cmd FROM tasks "
                 "WHERE status IN ('queued', 'download', 'selecting', 'processing', 'upload')"
             ).fetchall()
             for row in rows:
+                retry_cmd = str(row["retry_cmd"] or "").strip()
+                conn.execute(
+                    "UPDATE tasks SET status = 'failed', error = ?, updated_at = ? WHERE id = ?",
+                    (RESTART_ERROR, now, row["id"]),
+                )
+                cleaned += 1
+                if retry_cmd:
+                    if row["temp_dir"]:
+                        keep_dirs.add(Path(row["temp_dir"]).resolve())
+                    continue
                 temp_dir_str = row["temp_dir"]
                 if temp_dir_str:
                     shutil.rmtree(Path(temp_dir_str), ignore_errors=True)
@@ -192,16 +278,17 @@ class TaskQueue:
                                 p.unlink(missing_ok=True)
                     except (json.JSONDecodeError, OSError):
                         pass
-                conn.execute(
-                    "UPDATE tasks SET status = 'failed', error = ?, updated_at = ? WHERE id = ?",
-                    (RESTART_ERROR, now, row["id"]),
-                )
-                cleaned += 1
             conn.commit()
 
         # Remove leftover files and folders in temp_root that may have gone untracked.
         if self.temp_root.is_dir():
             for child in self.temp_root.iterdir():
+                try:
+                    resolved = child.resolve()
+                except OSError:
+                    resolved = child
+                if resolved in keep_dirs:
+                    continue
                 if child.is_dir():
                     shutil.rmtree(child, ignore_errors=True)
                 elif child.is_file():
@@ -210,6 +297,27 @@ class TaskQueue:
                     except OSError:
                         pass
         return cleaned
+
+    def take_resumable_interrupted(self) -> list[dict[str, Any]]:
+        """Return interrupted tasks that can be queued again, once per restart."""
+        self.init_db()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, kind, source, retry_cmd FROM tasks
+                WHERE status = 'failed' AND error = ?
+                AND retry_cmd IS NOT NULL AND TRIM(retry_cmd) != ''
+                ORDER BY created_at ASC, updated_at ASC
+                """,
+                (RESTART_ERROR,),
+            ).fetchall()
+            if rows:
+                conn.executemany(
+                    "UPDATE tasks SET error = ?, updated_at = ? WHERE id = ?",
+                    [(RESUMED_ERROR, time.time(), row["id"]) for row in rows],
+                )
+                conn.commit()
+        return [dict(row) for row in rows]
 
     async def start(self) -> int:
         """Recover interrupted tasks, prune old history, and start the queue workers."""
@@ -456,8 +564,84 @@ class TaskQueue:
             self._cleanup_task_files(task)
             raise
         self._tasks[task_id] = task
+        if task.scope is not None and task.scope.user_id not in self._rr_users:
+            self._rr_users.append(task.scope.user_id)
         self._queue.put_nowait((task, runner))
         return task
+
+    def _running_per_user(self) -> dict[int, int]:
+        counts: dict[int, int] = {}
+        for task in self._tasks.values():
+            if task.status in ACTIVE_STATUSES and task.status != "queued" and task.scope is not None:
+                counts[task.scope.user_id] = counts.get(task.scope.user_id, 0) + 1
+        return counts
+
+    def _pick_pending(
+        self, pending: list[tuple[TaskRecord, TaskRunner]], *, reserve: bool = True,
+    ) -> tuple[TaskRecord, TaskRunner] | None:
+        def cancelled(task: TaskRecord) -> bool:
+            return task.cancel_event.is_set() or task.status == "cancelled"
+
+        for item in pending:
+            if cancelled(item[0]):
+                if reserve:
+                    pending.remove(item)
+                return item
+        for item in pending:
+            task = item[0]
+            if task.scope is None:
+                if reserve:
+                    pending.remove(item)
+                    task.status = "download"
+                return item
+        counts = self._running_per_user()
+        if reserve:
+            for item in pending:
+                task = item[0]
+                if task.scope is not None and task.scope.user_id not in self._rr_users:
+                    self._rr_users.append(task.scope.user_id)
+        for user_id in list(self._rr_users):
+            if counts.get(user_id, 0) >= self.max_user_concurrent:
+                continue
+            for item in pending:
+                task = item[0]
+                if task.scope is not None and task.scope.user_id == user_id:
+                    if reserve:
+                        pending.remove(item)
+                        task.status = "download"
+                        self._rr_users.remove(user_id)
+                        self._rr_users.append(user_id)
+                    return item
+        return None
+
+    async def _run_task_with_retries(self, task: TaskRecord, runner: TaskRunner) -> str:
+        delays = self.network_retry_delays
+        attempt = 0
+        while True:
+            self.set_status(task, "download")
+            running = asyncio.create_task(runner(task))
+            task.asyncio_task = running
+            try:
+                return await running
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if (
+                    task.cancel_event.is_set()
+                    or attempt >= len(delays)
+                    or not is_transient_network_error(exc)
+                ):
+                    raise
+                delay = delays[attempt]
+                attempt += 1
+                logger.warning(
+                    "Task %s lost its network connection. Retrying in %.1f s (%d/%d).",
+                    task.id, delay, attempt, len(delays),
+                )
+                self.set_status(task, "queued")
+                sleeper = asyncio.create_task(asyncio.sleep(delay))
+                task.asyncio_task = sleeper
+                await sleeper
 
     async def _worker_loop(self, worker_idx: int) -> None:
         while True:
@@ -467,13 +651,8 @@ class TaskQueue:
                 if task.cancel_event.is_set() or task.status == "cancelled":
                     await self._finish_cancelled(task)
                     continue
-
-                self.set_status(task, "download")
-                coro = runner(task)
-                running = asyncio.create_task(coro)
-                task.asyncio_task = running
                 try:
-                    summary = await running
+                    summary = await self._run_task_with_retries(task, runner)
                 except asyncio.CancelledError:
                     await self._finish_cancelled(task, notify=self._started)
                     if not self._started:
@@ -498,6 +677,7 @@ class TaskQueue:
                     task.asyncio_task = None
             finally:
                 self._queue.task_done()
+                self._queue.notify()
                 self._maybe_prune_history()
 
     async def cancel(self, task_id: str, *, scope: TaskScope | None = None) -> tuple[bool, str]:
@@ -511,6 +691,7 @@ class TaskQueue:
             return False, f"Task `{task.id}` is already being cancelled."
 
         task.cancel_event.set()
+        self._queue.notify()
         for hook in list(task.cancel_hooks):
             try:
                 await hook()
