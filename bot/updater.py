@@ -57,12 +57,14 @@ async def git_status() -> tuple[bool, str]:
 
 async def git_pull() -> tuple[bool, str]:
     """Pull the current branch without merge commits."""
-    return await run_command("git", "pull", "--ff-only", timeout=PULL_TIMEOUT)
+    code, output = await run_command("git", "pull", "--ff-only", timeout=PULL_TIMEOUT)
+    return code == 0, output
 
 
 async def check_compile() -> tuple[bool, str]:
     """Check that the bot and tests still compile after an update."""
-    return await run_command(sys.executable, "-m", "compileall", "-q", "bot", "tests")
+    code, output = await run_command(sys.executable, "-m", "compileall", "-q", "bot", "tests")
+    return code == 0, output
 
 
 async def handle_update(event: Any, args: str, ctx: Any) -> None:

@@ -311,6 +311,18 @@ class PowerFeatureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await dispatch_message(private, ctx))
                 self.assertIn("private chat", private.edits[-1])
 
+    async def test_updater_helpers_treat_zero_exit_code_as_success(self) -> None:
+        from bot.updater import check_compile, git_pull
+
+        with patch("bot.updater.run_command", AsyncMock(return_value=(0, "Fast-forward"))) as run:
+            self.assertEqual(await git_pull(), (True, "Fast-forward"))
+            self.assertEqual(await check_compile(), (True, "Fast-forward"))
+            self.assertEqual(run.await_args_list[0].args[:2], ("git", "pull"))
+            self.assertIn("-m", run.await_args_list[1].args)
+        with patch("bot.updater.run_command", AsyncMock(return_value=(1, "fatal: error"))):
+            self.assertEqual(await git_pull(), (False, "fatal: error"))
+            self.assertEqual(await check_compile(), (False, "fatal: error"))
+
     async def test_duplicates_command_and_reuse_existing_copy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             config = self.make_config(Path(tmp))
