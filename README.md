@@ -94,6 +94,15 @@ Interactive controls in the companion bot:
 - Granted users get buttons for their own downloads and magnet file selection.
 - Inline search: type `@your_bot file <keyword>` to find files in `DOWNLOAD_DIR`, or `@your_bot yt <keyword>` to search YouTube.
 
+### Custom dashboard photo or GIF
+
+The dashboard can be a photo or GIF with a caption and the buttons below it.
+
+- From Saved Messages on the userbot account, reply to a photo, GIF, or MP4 animation with `.menuimage`. Send `.menuimage clear` to remove it.
+- Or set `MENU_MEDIA=/path/to/image.jpg` in `.env`, or place `assets/menu.jpg` or `assets/menu.gif` in the project folder. A file saved with `.menuimage` wins over both.
+- The image can be up to 10 MB. If the media fails to send, the dashboard falls back to a text message.
+- Buttons on the photo page work as usual. Opening another page sends a new text menu message and removes the photo page. Press **Menu** to return to the photo dashboard.
+
 ### Public direct links
 
 With `cloudflared` installed, start a Cloudflare Quick Tunnel in a second terminal. Match the port to `HTTP_PORT`.

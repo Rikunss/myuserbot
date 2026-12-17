@@ -272,7 +272,8 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
             f"`{p}ytaudio <url> [mp3]` — Download audio (m4a or opus by default, or add `mp3` to convert)\n"
             f"  Try `{p}ytaudio https://youtu.be/xxxx mp3`\n"
             f"`{p}info <url>` — Show the thumbnail, title, duration, and video resolution\n"
-            f"`{p}cookie <NAME=value>` — Update YouTube cookies from Saved Messages",
+            f"`{p}cookie <NAME=value>` — Update YouTube cookies from Saved Messages\n"
+            f"`{p}menuimage [clear]` — Set or clear the .menu photo/GIF from Saved Messages",
         ),
         "mirror": (
             "Mirror & Storage",
@@ -1589,6 +1590,11 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
 
     if owner and cmd in {"grant", "revoke", "access"}:
         await handle_access(event, cmd, args, ctx)
+        return True
+    if owner and cmd == "menuimage":
+        from .menu_media import handle_menu_image
+
+        await handle_menu_image(event, args, ctx)
         return True
     if cmd == "menu":
         from .command_menus import handle_dashboard

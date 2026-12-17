@@ -45,6 +45,11 @@ Semua fitur memakai menu inline bot pendamping (`MAGNET_MENU_BOT_TOKEN`), tanpa 
   - Reaksi ✅ saat selesai dan ❌ saat gagal.
   - Gagal reaksi tidak membuat tugas gagal (hanya log debug).
 
+- [x] **10. Foto/GIF custom di `.menu` (Opsi B)**
+  - Dashboard dikirim sebagai foto/GIF dengan caption dan tombol di satu pesan.
+  - Gambar diatur lewat `.menuimage` (reply foto/GIF di Saved Messages), `.menuimage clear`, `MENU_MEDIA` di `.env`, atau `assets/menu.*`.
+  - Pindah dari halaman foto ke halaman teks mengirim pesan menu baru dan menghapus pesan foto. Tombol Menu mengembalikan ke foto.
+
 ## Catatan uji
 
 - Tes ada di `tests/test_inline_menus.py` dan `tests/test_extras.py`.

@@ -24,6 +24,7 @@ from bot.inline_bot import INLINE_QUERY_PATTERN
 from bot.inline_menu import handle_menu_button, handle_menu_query
 from bot.inline_search import handle_file_query, handle_yt_query
 from bot.link_sources import LinkSource
+from bot.menu_media import MAX_MENU_MEDIA_BYTES, resolve_menu_media
 from bot.progress import ProgressSnapshot
 from bot.mega import MegaFile, MegaFolder
 from bot.queue import TaskQueue
@@ -52,6 +53,20 @@ class Message:
         message = Message(text, self.chat_id, message_id)
         self.replies.append(message)
         return message
+
+
+class MenuImageReply:
+    def __init__(
+        self, data: bytes, *, mime_type: str = "image/gif", photo: object | None = None,
+        name: str = "anim.gif", size: int | None = None,
+    ) -> None:
+        self.data = data
+        self.photo = photo
+        self.document = SimpleNamespace(mime_type=mime_type)
+        self.file = SimpleNamespace(size=len(data) if size is None else size, name=name)
+
+    async def download_media(self, file=None, **kwargs) -> bytes:
+        return self.data
 
 
 class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
@@ -92,12 +107,21 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(username, "menu_bot")
         self.assertRegex(query, r"^menu:[0-9a-f]{16}$")
         article = Mock(return_value=self.result)
+        photo = AsyncMock(return_value=self.result)
+        document = AsyncMock(return_value=self.result)
         event = SimpleNamespace(
-            sender_id=self.ctx.self_id, builder=SimpleNamespace(article=article), answer=AsyncMock(),
+            sender_id=self.ctx.self_id,
+            builder=SimpleNamespace(article=article, photo=photo, document=document),
+            answer=AsyncMock(),
         )
         await handle_menu_query(event, self.ctx, query.removeprefix("menu:"))
         event.answer.assert_awaited_once_with([self.result], cache_time=0, private=True)
-        self.page = article.call_args.kwargs
+        for kind, builder in (("article", article), ("photo", photo), ("document", document)):
+            if builder.called:
+                self.page = {"kind": kind, "args": builder.call_args.args, **builder.call_args.kwargs}
+                break
+        else:
+            self.fail("The menu handler did not build an inline result.")
         return [self.result]
 
     async def post_inline_result(self, *, entity: int, reply_to: int | None) -> Message:
@@ -1264,3 +1288,160 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent[0]["peer"], "peer")
         self.assertEqual(sent[0]["reaction"], [{"emoticon": "✅"}])
         await set_message_reaction(SimpleNamespace(client=None, owner_id=42), event, "❌")
+
+    async def test_menu_shows_custom_photo_and_gif_with_buttons(self) -> None:
+        data_dir = self.ctx.config.data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+        photo_file = data_dir / "menu-media.jpg"
+        photo_file.write_bytes(b"jpeg")
+        await self.send(Message(".menu", chat_id=42))
+        self.assertEqual(self.page["kind"], "photo")
+        self.assertEqual(self.page["args"][0], str(photo_file))
+        self.assertIn("Userbot menu", self.page["text"])
+        self.assertIn("Tasks", self.buttons())
+        self.assertIn("Pause queue", self.buttons())
+
+        command = Message(".menuimage", chat_id=42)
+        command.get_reply_message = AsyncMock(return_value=MenuImageReply(b"GIF89a", mime_type="image/gif"))
+        await self.send(command)
+        self.assertIn("saved", command.edits[-1])
+        gif_file = data_dir / "menu-media.gif"
+        self.assertTrue(gif_file.is_file())
+        self.assertFalse(photo_file.exists())
+
+        await self.send(Message(".menu", chat_id=42))
+        self.assertEqual(self.page["kind"], "document")
+        self.assertEqual(self.page["args"][0], str(gif_file))
+        self.assertEqual(self.page["type"], "gif")
+        self.assertEqual(self.page["mime_type"], "image/gif")
+        self.assertIn("Userbot menu", self.page["text"])
+        self.assertIn("Tasks", self.buttons())
+
+        photo_command = Message(".menuimage", chat_id=42)
+        photo_command.get_reply_message = AsyncMock(return_value=MenuImageReply(
+            b"jpeg", mime_type="image/jpeg", photo=object(), name="photo.jpg",
+        ))
+        await self.send(photo_command)
+        self.assertTrue(photo_file.is_file())
+        self.assertFalse(gif_file.exists())
+
+        clear_command = Message(".menuimage clear", chat_id=42)
+        await self.send(clear_command)
+        self.assertIn("cleared", clear_command.edits[-1])
+        self.assertFalse(photo_file.exists())
+        await self.send(Message(".menu", chat_id=42))
+        self.assertEqual(self.page["kind"], "article")
+        self.assertIn("Userbot menu", self.page["text"])
+
+    async def test_media_dashboard_swaps_messages_between_photo_and_text(self) -> None:
+        data_dir = self.ctx.config.data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "menu-media.jpg").write_bytes(b"jpeg")
+        await self.send(Message(".menu", chat_id=42))
+        self.assertEqual(self.page["kind"], "photo")
+        photo_posted = self.inline_posts[-1]
+        photo_posted.delete = AsyncMock()
+        menu, = self.ctx.inline_menus.values()
+        self.assertTrue(menu.media_message)
+
+        await self.press("Help")
+        self.assertEqual(self.page["kind"], "article")
+        self.assertIn("Command Help", self.page["text"])
+        self.assertEqual(len(self.inline_posts), 2)
+        photo_posted.delete.assert_awaited_once_with()
+        self.assertIs(menu.message, self.inline_posts[-1])
+        self.assertIs(menu.origin, self.inline_posts[-1])
+        self.assertFalse(menu.media_message)
+        self.assertIsNone(menu.event)
+
+        text_posted = self.inline_posts[-1]
+        text_posted.delete = AsyncMock()
+        await self.press("Menu")
+        self.assertEqual(self.page["kind"], "photo")
+        self.assertIn("Userbot menu", self.page["text"])
+        self.assertEqual(len(self.inline_posts), 3)
+        text_posted.delete.assert_awaited_once_with()
+        self.assertTrue(menu.media_message)
+        self.assertIn("Tasks", self.buttons())
+
+        posts = len(self.inline_posts)
+        await self.press("Pause queue")
+        self.assertEqual(len(self.inline_posts), posts)
+        self.assertTrue(self.queue.paused)
+        self.assertIn("paused", self.page["text"])
+        self.assertIn("Resume queue", self.buttons())
+
+    async def test_menuimage_requires_saved_messages_and_a_reply(self) -> None:
+        wrong_chat = Message(".menuimage", chat_id=99)
+        wrong_chat.get_reply_message = AsyncMock()
+        await self.send(wrong_chat)
+        self.assertIn("Saved Messages", wrong_chat.edits[-1])
+        wrong_chat.get_reply_message.assert_not_awaited()
+
+        no_reply = Message(".menuimage", chat_id=42)
+        await self.send(no_reply)
+        self.assertIn("Reply to a photo or GIF", no_reply.edits[-1])
+
+        wrong_type = Message(".menuimage", chat_id=42)
+        wrong_type.get_reply_message = AsyncMock(return_value=MenuImageReply(
+            b"pdf", mime_type="application/pdf", name="doc.pdf",
+        ))
+        await self.send(wrong_type)
+        self.assertIn("Reply to a photo or GIF", wrong_type.edits[-1])
+
+        too_big = Message(".menuimage", chat_id=42)
+        too_big.get_reply_message = AsyncMock(return_value=MenuImageReply(
+            b"png", mime_type="image/png", name="big.png", size=MAX_MENU_MEDIA_BYTES + 1,
+        ))
+        await self.send(too_big)
+        self.assertIn("10 MB", too_big.edits[-1])
+
+        clear_empty = Message(".menuimage clear", chat_id=42)
+        await self.send(clear_empty)
+        self.assertIn("No custom menu image", clear_empty.edits[-1])
+
+        extra = Message(".menuimage please", chat_id=42)
+        await self.send(extra)
+        self.assertIn("menuimage clear", extra.edits[-1])
+
+    async def test_menu_media_setting_and_resolution_order(self) -> None:
+        root = self.ctx.config.download_dir
+        data_dir = self.ctx.config.data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+        banner = root / "banner.png"
+        banner.write_bytes(b"png")
+        config = Config.load(environ={
+            "API_ID": "123", "API_HASH": "test",
+            "DOWNLOAD_DIR": str(root), "DATA_DIR": str(data_dir),
+            "MENU_MEDIA": str(banner), "LINK_TTL_HOURS": "12",
+        })
+        self.assertEqual(config.menu_media, str(banner))
+        self.assertEqual(resolve_menu_media(config), banner)
+
+        ignored = root / "notes.txt"
+        ignored.write_bytes(b"text")
+        bad_config = Config.load(environ={
+            "API_ID": "123", "API_HASH": "test",
+            "DOWNLOAD_DIR": str(root), "DATA_DIR": str(data_dir),
+            "MENU_MEDIA": str(ignored), "LINK_TTL_HOURS": "12",
+        })
+        self.assertIsNone(resolve_menu_media(bad_config))
+
+        saved = data_dir / "menu-media.gif"
+        saved.write_bytes(b"gif")
+        self.assertEqual(resolve_menu_media(config), saved)
+
+    async def test_media_failure_falls_back_to_text_dashboard(self) -> None:
+        data_dir = self.ctx.config.data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "menu-media.jpg").write_bytes(b"jpeg")
+        with (
+            patch("bot.inline_menu._media_result", AsyncMock(side_effect=RuntimeError("upload failed"))),
+            self.assertLogs("userbot.inline_menu", level="WARNING"),
+        ):
+            await self.send(Message(".menu", chat_id=42))
+        self.assertEqual(self.page["kind"], "article")
+        self.assertIn("Userbot menu", self.page["text"])
+        self.assertIn("Tasks", self.buttons())
+        menu, = self.ctx.inline_menus.values()
+        self.assertFalse(menu.media_message)

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from .auth import is_owner
 from .inline_bot import send_inline_menu
+from .menu_media import media_kind
 
 if TYPE_CHECKING:
     from .handlers import AppContext
@@ -26,6 +27,7 @@ MenuButton = tuple[str, MenuAction]
 class MenuPage:
     text: str
     rows: list[list[MenuButton]] = field(default_factory=list)
+    media: str | None = None
 
 
 @dataclass
@@ -42,6 +44,7 @@ class InlineMenu:
     refresh_task: asyncio.Task[None] | None = None
     scope: Any = None
     owner_user_id: int | None = None
+    media_message: bool = False
 
 
 @dataclass
@@ -64,6 +67,10 @@ class MenuClick:
 
     async def show(self, page: MenuPage) -> None:
         revision = self.menu.revision + 1
+        if (page.media is not None) != self.menu.media_message:
+            # Telegram cannot edit a text message into a photo/GIF message or back.
+            await self._replace_message(page, revision)
+            return
         buttons = _buttons(self.menu_id, page, revision)
         if self.event is not None:
             await self.event.edit(page.text, buttons=buttons, link_preview=False)
@@ -75,6 +82,34 @@ class MenuClick:
             await bot.edit_message(message.chat_id, message.id, page.text, buttons=buttons, link_preview=False)
         self.menu.page = page
         self.menu.revision = revision
+
+    async def _replace_message(self, page: MenuPage, revision: int) -> None:
+        ctx = self.ctx
+        username = ctx.magnet_menu_username
+        old_message = self.menu.message
+        if ctx.client is None or not username or old_message is None:
+            raise RuntimeError("The menu can no longer be edited.")
+        previous_page, previous_revision = self.menu.page, self.menu.revision
+        self.menu.page = page
+        self.menu.revision = revision
+        try:
+            new_message = await asyncio.wait_for(
+                send_inline_menu(ctx.client, username, old_message, f"menu:{self.menu_id}", reply_to_command=False),
+                timeout=10,
+            )
+        except BaseException:
+            self.menu.page = previous_page
+            self.menu.revision = previous_revision
+            raise
+        self.menu.message = new_message
+        self.menu.origin = new_message
+        self.menu.event = None
+        delete = getattr(old_message, "delete", None)
+        if callable(delete):
+            try:
+                await delete()
+            except Exception as exc:
+                logger.warning("Could not delete an old menu message (%s).", type(exc).__name__)
 
     async def edit(self, text: str) -> None:
         # Command handlers can use a menu as a message when reporting progress.
@@ -102,6 +137,17 @@ def _buttons(menu_id: str, page: MenuPage, revision: int) -> list[list[Any]] | N
     ] or None
 
 
+async def _media_result(builder: Any, media: str, caption: str, buttons: Any) -> Any:
+    """Build a photo or GIF inline result with a caption and buttons."""
+    if media_kind(media) == "gif":
+        mime = "video/mp4" if media.lower().endswith(".mp4") else "image/gif"
+        return await builder.document(
+            media, "Userbot menu", description="Tap to open the controls",
+            type="gif", mime_type=mime, text=caption, link_preview=False, buttons=buttons,
+        )
+    return await builder.photo(media, text=caption, link_preview=False, buttons=buttons)
+
+
 def schedule_menu_expiry(
     ctx: AppContext, message: Any, *, menu_id: str | None = None,
 ) -> asyncio.Task[None] | None:
@@ -115,13 +161,17 @@ def schedule_menu_expiry(
             if ctx.queue is not None and ctx.queue.get_active_tasks():
                 continue
             break
+        target = message
         if menu_id is not None:
             menu = ctx.inline_menus.pop(menu_id, None)
             if menu is not None:
                 _cancel_refresh(menu)
-        if callable(delete):
+                if menu.message is not None:
+                    target = menu.message
+        target_delete = getattr(target, "delete", None)
+        if callable(target_delete):
             try:
-                await delete()
+                await target_delete()
             except Exception as exc:
                 logger.warning("Could not delete an idle dashboard message (%s).", type(exc).__name__)
 
@@ -230,10 +280,21 @@ async def handle_menu_query(event: Any, ctx: AppContext, menu_id: str) -> None:
     results = []
     menu = ctx.inline_menus.get(menu_id)
     if event.sender_id == (ctx.self_id or ctx.owner_id) and menu is not None:
-        results.append(event.builder.article(
-            "Userbot controls", text=menu.page.text, link_preview=False,
-            buttons=_buttons(menu_id, menu.page, menu.revision),
-        ))
+        buttons = _buttons(menu_id, menu.page, menu.revision)
+        result = None
+        if menu.page.media:
+            try:
+                result = await _media_result(event.builder, menu.page.media, menu.page.text, buttons)
+            except Exception as exc:
+                logger.warning("Could not add the menu image (%s).", type(exc).__name__)
+            else:
+                menu.media_message = True
+        if result is None:
+            menu.media_message = False
+            result = event.builder.article(
+                "Userbot controls", text=menu.page.text, link_preview=False, buttons=buttons,
+            )
+        results.append(result)
     await event.answer(results, cache_time=0, private=True)
 
 

@@ -51,6 +51,7 @@ from .inline_menu import (
     schedule_menu_refresh,
 )
 from .media import is_video_file, probe_video
+from .menu_media import resolve_menu_media
 from .profile import telegram_user_names
 from .progress import _render_bar
 from .storage import (
@@ -119,12 +120,16 @@ def _dashboard_page(ctx: AppContext) -> MenuPage:
     storage = _storage_line(ctx)
     if storage is not None:
         lines.append(storage)
-    return MenuPage("\n".join(lines), [
+    page = MenuPage("\n".join(lines), [
         [("Tasks", show_tasks), ("Files", _show_files)],
         [("Links", _show_links), ("System", _show_system)],
         [("Access", _show_access), ("Help", _show_help)],
         [(_queue_toggle_label(ctx), _toggle_queue)],
     ])
+    media = resolve_menu_media(ctx.config)
+    if media is not None:
+        page.media = str(media)
+    return page
 
 
 async def _toggle_queue(click: MenuClick) -> None:
