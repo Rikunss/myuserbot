@@ -115,6 +115,9 @@ class AppContext:
     pending_menu_expirations: set[asyncio.Task[None]] = field(default_factory=set)
     log_chat_id: int | None = None
     activity_cache: dict[int, str] = field(default_factory=dict)
+    pm_permit_enabled: bool = False
+    pm_warned: dict[int, float] = field(default_factory=dict)
+    pm_pending: dict[int, dict[str, Any]] = field(default_factory=dict)
     command_grants: CommandGrants = field(init=False)
 
     def __post_init__(self) -> None:
@@ -266,6 +269,10 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
             f"`{p}speedtest` — Test internet latency, download speed, and upload speed\n"
             f"`{p}logs [count]` — Show the latest log lines (default 20)\n"
             f"`{p}setlog [off|status]` — Send detailed bot activity logs to the current chat\n"
+            f"`{p}pmpermit [on|off]` — Protect private messages from unknown users\n"
+            f"`{p}approve [user_id]`, `{p}disapprove [user_id]` — Approve or disapprove a PM user\n"
+            f"`{p}block [user_id]`, `{p}unblock [user_id]` — Block or unblock a user\n"
+            f"`{p}listapproved` — List users approved for private messages\n"
             f"`{p}update [status]` — Pull updates from git and restart after a compile check\n"
             f"`{p}backup <passphrase>` — Send an encrypted state backup to Saved Messages\n"
             f"`{p}restore <passphrase>` — Reply to a backup file to restore it on next restart\n"
@@ -1395,7 +1402,18 @@ async def handle_link(
             except (OSError, YtdlError) as exc:
                 if use_ytdlp:
                     raise
-                raise LinkSourceError("Could not download media from this page. Try a direct file URL.") from exc
+                reason = " ".join(str(exc).split())
+                if len(reason) > 180:
+                    reason = reason[:177] + "..."
+                suffix = f" ({reason})" if reason else ""
+                lowered = reason.lower()
+                if "piracy" in lowered or "no longer supported" in lowered:
+                    hint = "The site is blocked by yt-dlp. Use a direct file URL."
+                else:
+                    hint = "Try a direct file URL or add --cookie/--header."
+                raise LinkSourceError(
+                    f"Could not download media from this page{suffix}. {hint}"
+                ) from exc
         else:
             if ctx.mirror is None:
                 raise RuntimeError("The aria2 mirror service is unavailable.")
@@ -1752,6 +1770,10 @@ async def resume_interrupted_tasks(ctx: AppContext) -> int:
 
 async def dispatch_message(event: Any, ctx: AppContext) -> bool:
     """Handle commands from the owner and users with the required grant."""
+    from .pm_permit import handle_pm_message
+
+    if await handle_pm_message(event, ctx):
+        return False
     parsed = parse_command(getattr(event, "raw_text", None), ctx.config.cmd_prefix)
     if parsed is None:
         return False
@@ -1782,6 +1804,16 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         from .activity_log import handle_setlog
 
         await handle_setlog(event, args, ctx)
+        return True
+    if owner and cmd == "pmpermit":
+        from .pm_permit import handle_pmpermit
+
+        await handle_pmpermit(event, args, ctx)
+        return True
+    if owner and cmd in {"approve", "disapprove", "block", "unblock", "listapproved"}:
+        from .pm_permit import handle_pm_command
+
+        await handle_pm_command(event, cmd, args, ctx)
         return True
     if owner and cmd in {"grant", "revoke", "access"}:
         await handle_access(event, cmd, args, ctx)

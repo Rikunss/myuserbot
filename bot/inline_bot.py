@@ -87,10 +87,14 @@ async def start_inline_bot(ctx: AppContext) -> None:
         except Exception as exc:
             logger.warning("Could not prepare an inline menu (%s).", type(exc).__name__)
 
-    @bot.on(events.CallbackQuery(pattern=rb"^(?:help|magnet|menu):"))
+    @bot.on(events.CallbackQuery(pattern=rb"^(?:help|magnet|menu|pmpermit):"))
     async def on_button(event: Any) -> None:
         try:
-            if event.data.startswith(b"menu:"):
+            if event.data.startswith(b"pmpermit:"):
+                from .pm_permit import handle_pm_button
+
+                await handle_pm_button(event, ctx)
+            elif event.data.startswith(b"menu:"):
                 await handle_menu_button(event, ctx)
             elif event.data.startswith(b"help:"):
                 await event.answer("This menu has expired. Send the command again.", alert=True)

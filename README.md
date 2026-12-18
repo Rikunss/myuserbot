@@ -64,6 +64,7 @@ Run the start command from the project folder and sign in when prompted. Send `.
 | `.links`, `.unlink <id>` | List or revoke direct links. |
 | `.update [status]`, `.backup <passphrase>`, `.restore <passphrase>` | Pull updates from git, or back up and restore the state files. |
 | `.setlog [off\|status]` | Send detailed bot activity logs to the current chat. Works in any chat. |
+| `.pmpermit [on\|off]`, `.approve [id]`, `.disapprove [id]`, `.block [id]`, `.unblock [id]`, `.listapproved` | Protect private messages: approve, block, or list unknown senders. |
 | `.sys`, `.ping`, `.speedtest`, `.logs`, `.restart` | Check or manage the userbot. |
 | `.profile` | Show the signed-in account's profile or the profile of a replied-to sender. |
 
@@ -72,6 +73,15 @@ For magnets with text controls, use `.files <id> [folder <number>] [page]` to br
 To delete several downloads, open `.menu` → **Files** → **Select multiple**. Mark files or folders across pages, then choose **Delete selected** and confirm.
 
 For an HTTP download page, `.link` checks public file links, embedded media, JSON-LD data, and inline script URLs, then tries yt-dlp if the page offers no usable file link. It prefers marked download links when several files are available. Google Drive, Dropbox, GitHub blob/raw, and Pixeldrain links are converted to direct file URLs first. If the server returns an HTML page instead of a file, the page is not saved; the task fails with a clear message. Add `--cookie "name=value; other=value"` or `--header "Name: Value"` when a download needs a session cookie, user agent, or other header. For a page that requires browser interaction, supply a direct file URL or link to a file already in `DOWNLOAD_DIR`.
+
+### PM Permit
+
+Send `.pmpermit on` to protect private messages. When an unknown user sends a private message, the bot warns them and sends an approval prompt to the owner with **Approve** and **Block** buttons through the companion bot. If the companion bot is not available, the owner receives a plain prompt and can use `.approve <user_id>` or `.block <user_id>`. Approved users chat normally. Messages from blocked users are deleted. The same warning is sent at most once every 10 minutes per user.
+
+- `.approve [user_id]`, `.disapprove [user_id]`, `.block [user_id]`, `.unblock [user_id]`: use an ID, reply to the user's message, or send the command in the user's private chat. Command messages sent in an unknown user's chat are deleted and the reply goes to Saved Messages.
+- `.listapproved`: show approved users.
+- `.pmpermit` shows the current status; `.pmpermit off` disables PM Permit.
+- Settings, approved users, and blocked users are saved in `state.db` and stay after a restart. Every PM Permit action is sent to the `.setlog` chat.
 
 ### Activity log
 

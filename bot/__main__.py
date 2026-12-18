@@ -18,6 +18,7 @@ from .fileserver import FileServer, LinkStore
 from .handlers import AppContext, dispatch_message, resume_interrupted_tasks
 from .inline_bot import start_inline_bot
 from .mirror import Aria2Client
+from .pm_permit import load_pm_enabled
 from .queue import TaskQueue
 from .storage import format_bytes
 
@@ -115,6 +116,7 @@ async def run_bot() -> int:
         stop_event=stop_event,
     )
     ctx.log_chat_id = load_log_chat(config.db_path)
+    ctx.pm_permit_enabled = load_pm_enabled(config.db_path)
 
     async def _log_link_download(info: dict) -> None:
         detail = (

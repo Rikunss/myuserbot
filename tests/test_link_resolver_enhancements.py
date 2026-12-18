@@ -208,6 +208,52 @@ class LinkEnhancementTests(unittest.IsolatedAsyncioTestCase):
                 'https://example.test/a --cookie "a=1" --header "Cookie: b=2"', 12,
             )
 
+    async def test_ytdlp_page_failure_reports_the_underlying_reason(self) -> None:
+        from bot.ytdl import YtdlError
+
+        page = "https://example.test/watch"
+        self.download_page(page, "<html><iframe src='/embedded'></iframe></html>")
+        ctx, queue, store = await self.start_bot()
+        event = SimpleNamespace(
+            sender_id=42, chat_id=42, raw_text=f".link {page}", edit=AsyncMock(),
+        )
+        with patch(
+            "bot.handlers.download_media",
+            AsyncMock(side_effect=YtdlError("Unsupported URL: this page needs JavaScript")),
+        ):
+            self.assertTrue(await dispatch_message(event, ctx))
+            await asyncio.wait_for(queue._queue.join(), timeout=5)
+
+        message = event.edit.await_args.args[0]
+        self.assertIn("Could not download media from this page", message)
+        self.assertIn("this page needs JavaScript", message)
+        self.assertIn("--cookie/--header", message)
+        self.assertEqual(store.list_active(limit=5), [])
+
+    async def test_ytdlp_piracy_block_is_reported_clearly(self) -> None:
+        from bot.ytdl import YtdlError
+
+        page = "https://example.test/watch"
+        self.download_page(page, "<html><iframe src='/embedded'></iframe></html>")
+        ctx, queue, store = await self.start_bot()
+        event = SimpleNamespace(
+            sender_id=42, chat_id=42, raw_text=f".link {page}", edit=AsyncMock(),
+        )
+        with patch(
+            "bot.handlers.download_media",
+            AsyncMock(side_effect=YtdlError(
+                "ERROR: [Piracy] This website is no longer supported since it has been "
+                "determined to be primarily used for piracy."
+            )),
+        ):
+            self.assertTrue(await dispatch_message(event, ctx))
+            await asyncio.wait_for(queue._queue.join(), timeout=5)
+
+        message = event.edit.await_args.args[0]
+        self.assertIn("blocked by yt-dlp", message)
+        self.assertIn("Use a direct file URL", message)
+        self.assertNotIn("--cookie/--header", message)
+
     async def test_link_command_passes_cookie_and_headers_to_resolver_and_aria2(self) -> None:
         page = "https://example.test/landing"
         target = "https://example.test/file.zip"
