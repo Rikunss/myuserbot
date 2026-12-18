@@ -292,6 +292,8 @@ class PowerFeatureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(ctx.restart_requested)
                 self.assertTrue(ctx.stop_event.is_set())
                 self.assertIn("Restarting", update_event.edits[-1])
+                from bot.updater import load_pending_update
+                self.assertEqual(load_pending_update(config.db_path), (42, 1))
 
                 ctx.restart_requested = False
                 ctx.stop_event.clear()
@@ -310,6 +312,38 @@ class PowerFeatureTests(unittest.IsolatedAsyncioTestCase):
                 private = FakeMessage(".update", chat_id=99)
                 self.assertTrue(await dispatch_message(private, ctx))
                 self.assertIn("private chat", private.edits[-1])
+
+    async def test_update_confirmation_is_sent_after_restart(self) -> None:
+        from bot.updater import load_pending_update, notify_update_finished, save_pending_update
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.make_config(Path(tmp))
+            save_pending_update(config.db_path, 42, 7)
+            self.assertEqual(load_pending_update(config.db_path), (42, 7))
+            client = SimpleNamespace(edit_message=AsyncMock())
+            ctx = self.make_ctx(config, client=client)
+            status = (True, "• Branch: `main`\n• Commit: `abc1234`")
+            with patch("bot.updater.git_status", AsyncMock(return_value=status)):
+                self.assertTrue(await notify_update_finished(ctx))
+            args = client.edit_message.await_args.args
+            self.assertEqual(args[:2], (42, 7))
+            self.assertIn("Update done", args[2])
+            self.assertIn("abc1234", args[2])
+            self.assertIsNone(load_pending_update(config.db_path))
+            self.assertFalse(await notify_update_finished(ctx))
+            self.assertEqual(client.edit_message.await_count, 1)
+
+            save_pending_update(config.db_path, 42, 8)
+            client2 = SimpleNamespace(
+                edit_message=AsyncMock(side_effect=RuntimeError("message gone")),
+                send_message=AsyncMock(),
+            )
+            ctx2 = self.make_ctx(config, client=client2)
+            with patch("bot.updater.git_status", AsyncMock(return_value=status)):
+                self.assertTrue(await notify_update_finished(ctx2))
+            client2.send_message.assert_awaited_once()
+            self.assertEqual(client2.send_message.await_args.args[0], 42)
+            self.assertIn("Update done", client2.send_message.await_args.args[1])
 
     async def test_updater_helpers_treat_zero_exit_code_as_success(self) -> None:
         from bot.updater import check_compile, git_pull

@@ -21,6 +21,7 @@ from .mirror import Aria2Client
 from .pm_permit import load_pm_enabled
 from .queue import TaskQueue
 from .storage import format_bytes
+from .updater import notify_update_finished
 
 
 async def run_bot() -> int:
@@ -168,6 +169,10 @@ async def run_bot() -> int:
             ),
             status="berhasil",
         )
+        try:
+            await notify_update_finished(ctx)
+        except Exception:
+            logger.warning("Could not send the update confirmation message.", exc_info=True)
         done, pending = await asyncio.wait(
             {client_task, stop_task},
             return_when=asyncio.FIRST_COMPLETED,

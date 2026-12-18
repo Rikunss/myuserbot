@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,71 @@ logger = logging.getLogger("userbot.updater")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 COMMAND_TIMEOUT = 60.0
 PULL_TIMEOUT = 120.0
+PENDING_UPDATE_KEY = "pending_update_notice"
+SETTINGS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS bot_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+)
+"""
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    return sqlite3.connect(db_path)
+
+
+def save_pending_update(db_path: Path, chat_id: int, message_id: int) -> None:
+    """Remember the .update message so the restarted bot can confirm the result."""
+    payload = json.dumps({"chat_id": int(chat_id), "message_id": int(message_id)})
+    conn = _connect(db_path)
+    try:
+        with conn:
+            conn.execute(SETTINGS_TABLE_SQL)
+            conn.execute(
+                "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (PENDING_UPDATE_KEY, payload),
+            )
+    finally:
+        conn.close()
+
+
+def load_pending_update(db_path: Path) -> tuple[int, int] | None:
+    """Return the saved update chat ID and message ID, if any."""
+    try:
+        conn = _connect(db_path)
+        try:
+            with conn:
+                conn.execute(SETTINGS_TABLE_SQL)
+                row = conn.execute(
+                    "SELECT value FROM bot_settings WHERE key = ?", (PENDING_UPDATE_KEY,),
+                ).fetchone()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return None
+    if row is None:
+        return None
+    try:
+        data = json.loads(row[0])
+        return int(data["chat_id"]), int(data["message_id"])
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def clear_pending_update(db_path: Path) -> None:
+    """Remove the saved update message notice."""
+    try:
+        conn = _connect(db_path)
+        try:
+            with conn:
+                conn.execute(SETTINGS_TABLE_SQL)
+                conn.execute("DELETE FROM bot_settings WHERE key = ?", (PENDING_UPDATE_KEY,))
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        logger.warning("Could not clear the pending update notice.", exc_info=True)
 
 
 def _clip(text: str, limit: int = 700) -> str:
@@ -102,7 +169,41 @@ async def handle_update(event: Any, args: str, ctx: Any) -> None:
             f"Update pulled, but the compile check failed. Not restarting.\n`{_clip(errors) or 'compileall failed'}`",
         )
         return
+    chat_id = getattr(event, "chat_id", None)
+    message_id = getattr(event, "id", None)
+    if chat_id is not None and message_id is not None:
+        try:
+            save_pending_update(ctx.config.db_path, chat_id, message_id)
+        except (OSError, sqlite3.Error):
+            logger.warning("Could not save the pending update notice.", exc_info=True)
     await safe_edit(event, "Update pulled and compile check passed. Restarting the userbot...")
     ctx.restart_requested = True
     if ctx.stop_event is not None:
         ctx.stop_event.set()
+
+
+async def notify_update_finished(ctx: Any) -> bool:
+    """Confirm in the original chat that the updated userbot restarted."""
+    db_path = ctx.config.db_path
+    pending = load_pending_update(db_path)
+    if pending is None:
+        return False
+    clear_pending_update(db_path)
+    chat_id, message_id = pending
+    ok, status = await git_status()
+    version = status if ok else "Could not read the current version."
+    message = f"**Update done.** The userbot restarted on the latest version.\n{version}"
+    client = getattr(ctx, "client", None)
+    if client is None:
+        return False
+    try:
+        await client.edit_message(chat_id, message_id, message)
+        return True
+    except Exception:
+        logger.warning("Could not edit the update message; sending a new one.", exc_info=True)
+    try:
+        await client.send_message(chat_id, message)
+        return True
+    except Exception:
+        logger.warning("Could not send the update confirmation message.", exc_info=True)
+        return False
