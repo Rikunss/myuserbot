@@ -118,6 +118,12 @@ class AppContext:
     pm_permit_enabled: bool = False
     pm_warned: dict[int, float] = field(default_factory=dict)
     pm_pending: dict[int, dict[str, Any]] = field(default_factory=dict)
+    self_username: str | None = None
+    afk_replies: dict[int, float] = field(default_factory=dict)
+    flood_hits: dict[tuple[int, int], list[float]] = field(default_factory=dict)
+    reminders: dict[int, asyncio.Task[Any]] = field(default_factory=dict)
+    reminder_counter: int = 0
+    autodelete_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     command_grants: CommandGrants = field(init=False)
 
     def __post_init__(self) -> None:
@@ -262,79 +268,86 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
     return {
         "system": (
             "System",
-            f"`{p}menu` — Open the dashboard and command reference\n"
-            f"`{p}profile` — Show your Telegram profile or the sender of a replied-to message\n"
-            f"`{p}ping` — Check bot responsiveness and message edit latency\n"
-            f"`{p}sys` — Show system, storage, CPU, RAM, battery, and service information\n"
-            f"`{p}speedtest` — Test internet latency, download speed, and upload speed\n"
-            f"`{p}logs [count]` — Show the latest log lines (default 20)\n"
-            f"`{p}setlog [off|status]` — Send detailed bot activity logs to the current chat\n"
-            f"`{p}pmpermit [on|off]` — Protect private messages from unknown users\n"
-            f"`{p}approve [user_id]`, `{p}disapprove [user_id]` — Approve or disapprove a PM user\n"
-            f"`{p}block [user_id]`, `{p}unblock [user_id]` — Block or unblock a user\n"
-            f"`{p}listapproved` — List users approved for private messages\n"
-            f"`{p}update [status]` — Pull updates from git and restart after a compile check\n"
-            f"`{p}backup <passphrase>` — Send an encrypted state backup to Saved Messages\n"
-            f"`{p}restore <passphrase>` — Reply to a backup file to restore it on next restart\n"
-            f"`{p}restart` — Restart the userbot cleanly",
+            f"`{p}menu` — Open the dashboard and help\n"
+            f"`{p}profile` — Profile of you or a replied user\n"
+            f"`{p}ping` — Check bot latency\n"
+            f"`{p}sys` — System, storage, CPU, RAM, battery info\n"
+            f"`{p}speedtest` — Test latency and download/upload speed\n"
+            f"`{p}logs [count]` — Latest log lines (default 20)\n"
+            f"`{p}setlog [off|status]` — Send activity logs to this chat\n"
+            f"`{p}pmpermit [on|off]` — Protect private messages\n"
+            f"`{p}approve|disapprove|block|unblock [id]` — Manage PM users\n"
+            f"`{p}listapproved` — List approved PM users\n"
+            f"`{p}update [status]` — Pull git updates and restart\n"
+            f"`{p}backup <passphrase>`, `{p}restore <passphrase>` — Backup or restore state\n"
+            f"`{p}restart` — Restart the userbot",
         ),
         "media": (
             "YouTube & Media",
-            f"`{p}yt <url> [resolution]` — Download a video (up to {DEFAULT_MAX_RESOLUTION}p by default)\n"
+            f"`{p}yt <url> [resolution]` — Download a video (up to {DEFAULT_MAX_RESOLUTION}p)\n"
             f"  Try `{p}yt https://youtu.be/xxxx 480`\n"
-            f"`{p}ytaudio <url> [mp3]` — Download audio (m4a or opus by default, or add `mp3` to convert)\n"
-            f"  Try `{p}ytaudio https://youtu.be/xxxx mp3`\n"
-            f"`{p}info <url>` — Show the thumbnail, title, duration, and video resolution\n"
-            f"`{p}cookie <NAME=value>` — Update YouTube cookies from Saved Messages\n"
-            f"`{p}menuimage [clear]` — Set or clear the .menu photo/GIF from Saved Messages\n"
-            f"`{p}compress <file> [crf 18-35]` — Compress a video in DOWNLOAD_DIR with ffmpeg\n"
-            f"`{p}convert <file> mp3` — Extract audio from a video or audio file as MP3\n"
-            f"`{p}preview <file|folder>` — Show a photo/video preview or send a folder album\n"
-            f"`{p}thumb <file> [seconds]` — Save a JPEG thumbnail or a short preview clip",
+            f"`{p}ytaudio <url> [mp3]` — Download audio\n"
+            f"`{p}info <url>` — Show thumbnail, title, duration, resolution\n"
+            f"`{p}cookie <NAME=value>` — Update YouTube cookies\n"
+            f"`{p}menuimage [clear]` — Set or clear the .menu photo/GIF\n"
+            f"`{p}compress <file> [crf 18-35]` — Compress video with ffmpeg\n"
+            f"`{p}convert <file> mp3` — Extract audio as MP3\n"
+            f"`{p}preview <file|folder>` — File preview or folder album\n"
+            f"`{p}thumb <file> [seconds]` — Save JPEG thumbnail or short clip\n"
+            f"`{p}trim <file> <start> <end>` — Cut a video or audio file\n"
+            f"`{p}screenshot <file> [sec]`, `{p}resize <file> <wxh>` — Frame or resize\n"
+            f"`{p}toaudio|tovideo <file>` — Convert to MP3 or MP4",
         ),
         "mirror": (
             "Mirror & Storage",
-            f"`{p}mirror <url|magnet>` — Download with aria2, or reply to a `.torrent` file\n"
-            f"`{p}grab [all]` — Reply to a message to pick a URL, download its attachment, or queue all links\n"
-            f"`{p}dupes` — Show files in DOWNLOAD_DIR with identical content\n"
-            f"`{p}files <id> [folder <number>] [page]` — Browse folders and files in a magnet download\n"
-            f"`{p}select <id> <1,3-5|all>` — Select magnet files and start downloading\n"
-            f"`{p}peek` — Reply to a Telegram media to show its details and saved copy\n"
-            f"`{p}peek <chat> [count]` — Preview recent photos and videos in a chat you can access\n"
-            f"`{p}upload <filename|folder>` — Upload an existing file or folder from DOWNLOAD_DIR\n"
-            f"`{p}ls [keyword] [--sort name|size|date] [--page N]` — Search and sort downloaded files\n"
-            f"`{p}del <filename|all>` — Delete files from the download folder",
+            f"`{p}mirror <url|magnet>` — Download with aria2 or reply .torrent\n"
+            f"`{p}grab [all]` — Reply to pick a link, file, or queue all links\n"
+            f"`{p}dupes` — List duplicate files by content\n"
+            f"`{p}files <id> [folder <n>] [page]`, `{p}select <id> <1,3-5|all>` — Magnet files\n"
+            f"`{p}peek` / `{p}peek <chat> [count]` — Media details or recent chat media\n"
+            f"`{p}upload <filename|folder>` — Upload from DOWNLOAD_DIR\n"
+            f"`{p}ls [keyword] [--sort name|size|date] [--page N]` — Search downloads\n"
+            f"`{p}del <filename|all>` — Delete files from DOWNLOAD_DIR",
         ),
         "tasks": (
             "Tasks",
             f"`{p}batch` — Queue up to {MAX_BATCH_URLS} URLs, one per line\n"
             f"`{p}status` — List running and queued tasks\n"
-            f"`{p}cancel <id>` — Cancel a task and delete its partial files\n"
-            f"`{p}history [count]` — Show recent tasks from the database (default 10)\n"
-            f"`{p}retry <id>` — Rerun a `failed` or `cancelled` task",
+            f"`{p}cancel <id>` — Cancel a task and delete partial files\n"
+            f"`{p}history [count]` — Show recent tasks (default 10)\n"
+            f"`{p}retry <id>` — Rerun a failed or cancelled task",
         ),
         "links": (
             "Direct Links",
-            f"`{p}link [url|filename] [--ttl 2h] [--share] [--once|--max N]` — Create or share a direct link\n"
-            f"`{p}links [page]` — Show active direct links and their remaining time\n"
+            f"`{p}link [url|filename] [--ttl 2h] [--share] [--once|--max N]` — Create a direct link\n"
+            f"`{p}links [page]` — List active links and remaining time\n"
             f"`{p}unlink <id>` — Revoke a direct link",
         ),
         "access": (
             "Command Access",
-            f"`{p}grant <user_id> <commands>` — Grant one or more commands\n"
-            f"`{p}revoke <user_id> [commands]` — Remove selected commands or all access\n"
-            f"`{p}access [page]` — View users and revoke access from the menu\n"
-            f"Reply to a user's message to use `{p}grant` or `{p}revoke` without their ID.",
+            f"`{p}grant <user_id> <commands>` — Grant commands\n"
+            f"`{p}revoke <user_id> [commands]` — Remove commands or all access\n"
+            f"`{p}access [page]` — View users and revoke access\n"
+            f"Reply to a user to use `{p}grant` or `{p}revoke` without an ID.",
         ),
         "autoreply": (
             "Auto-reply & Moderation",
-            f"`{p}schedule <time> <text|reply>` — Send a message later (`30s`, `5m`, `2h`)\n"
-            f"`{p}addsnip <word> [file]`, `{p}remsnip`, `{p}listsnip` — Save or list `$word` snips\n"
-            f"`{p}addfilter <word> [file]`, `{p}remfilter`, `{p}listfilter` — Per-chat keyword replies\n"
+            f"`{p}schedule <time> <text|reply>` — Send a message later\n"
+            f"`{p}addsnip <word> [file]`, `{p}remsnip`, `{p}listsnip` — `$word` snips\n"
+            f"`{p}addfilter <word> [file]`, `{p}remfilter`, `{p}listfilter` — Chat filters\n"
             f"`{p}purge` — Reply to delete messages up to this command\n"
             f"`{p}ban|unban|kick|mute|unmute [user_id]` — Manage group members\n"
             f"`{p}warn|warns|resetwarns [user_id]` — 3 warnings auto-ban\n"
-            f"`{p}addblacklist|remblacklist|listblacklist <word>` — Delete banned-word messages",
+            f"`{p}addblacklist|remblacklist|listblacklist <word>` — Delete banned words",
+        ),
+        "extras": (
+            "Group & Extras",
+            f"`{p}afk [reason|off]` — Auto-reply while away\n"
+            f"`{p}setwelcome|setgoodbye <text|off>`, `{p}welcome|goodbye on|off` — Greetings\n"
+            f"`{p}antilink|antiforward|antichannel on|off`, `{p}antiflood <n> [s]` — Anti-spam\n"
+            f"`{p}save|get|clear <name>`, `{p}notes` — Per-chat `#name` notes\n"
+            f"`{p}id`, `{p}whois`, `{p}adminlist`, `{p}promote|demote`, `{p}pin|unpin`, `{p}lock|unlock` — Group admin\n"
+            f"`{p}remind <time> <text>`, `{p}autodelete <seconds|off>` — Reminders and auto-delete",
         ),
     }
 
@@ -1790,6 +1803,10 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
 
         if await handle_moderation(event, ctx):
             return False
+        from .extras import handle_extra_message
+
+        if await handle_extra_message(event, ctx):
+            return False
         from .autoreply import handle_autoreply
 
         await handle_autoreply(event, ctx)
@@ -1816,6 +1833,10 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
     await log_command(
         event, ctx, cmd, args, allowed=True, role="Owner" if owner else "Pengguna delegasi",
     )
+    if owner and cmd != "autodelete":
+        from .extras import schedule_autodelete
+
+        schedule_autodelete(event, ctx)
 
     if owner and cmd == "setlog":
         from .activity_log import handle_setlog
@@ -1849,6 +1870,22 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         from .moderation import handle_moderation_command
 
         await handle_moderation_command(event, cmd, args, ctx)
+        return True
+    if owner and cmd in {
+        "afk", "setwelcome", "setgoodbye", "welcome", "goodbye", "antispam", "antilink",
+        "antiforward", "antichannel", "antiflood", "save", "get", "notes", "clear",
+        "remind", "autodelete",
+    }:
+        from .extras import handle_extra_command
+
+        await handle_extra_command(event, cmd, args, ctx)
+        return True
+    if owner and cmd in {
+        "id", "whois", "adminlist", "promote", "demote", "pin", "unpin", "lock", "unlock",
+    }:
+        from .group_admin import handle_group_admin_command
+
+        await handle_group_admin_command(event, cmd, args, ctx)
         return True
     if owner and cmd in {"grant", "revoke", "access"}:
         await handle_access(event, cmd, args, ctx)
@@ -1976,6 +2013,11 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         from .media_tools import handle_convert
 
         await handle_convert(event, args, ctx)
+        return True
+    if cmd in {"trim", "screenshot", "resize", "toaudio", "tovideo"}:
+        from .media_tools import handle_extra_media
+
+        await handle_extra_media(event, cmd, args, ctx)
         return True
     if cmd == "link":
         await handle_link(event, args, ctx)

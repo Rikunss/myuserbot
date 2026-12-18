@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shutil
 import time
 from pathlib import Path
@@ -20,9 +21,15 @@ DEFAULT_CRF = 28
 
 
 def build_ffmpeg_args(
-    ffmpeg: str, source: Path, target: Path, mode: str, crf: int = DEFAULT_CRF,
+    ffmpeg: str,
+    source: Path,
+    target: Path,
+    mode: str,
+    crf: int = DEFAULT_CRF,
+    options: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Build the ffmpeg command for compress or mp3 conversion."""
+    """Build the ffmpeg command for media compression, conversion, and edits."""
+    opts = options or {}
     command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(source)]
     if mode == "compress":
         command.extend([
@@ -32,9 +39,42 @@ def build_ffmpeg_args(
         ])
     elif mode == "convert":
         command.extend(["-vn", "-c:a", "libmp3lame", "-q:a", "2"])
+    elif mode == "trim":
+        start = float(opts.get("start", 0.0))
+        end = float(opts.get("end", 0.0))
+        command.extend([
+            "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        ])
+    elif mode == "screenshot":
+        seek = float(opts.get("seek", 1.0))
+        command.extend(["-ss", f"{seek:.3f}", "-frames:v", "1", "-q:v", "2"])
+    elif mode == "resize":
+        width = int(opts.get("width", 1280))
+        height = int(opts.get("height", 720))
+        command.extend([
+            "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease",
+        ])
+        if target.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+            command.extend(["-frames:v", "1", "-q:v", "2"])
+        else:
+            command.extend([
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+            ])
+    elif mode == "toaudio":
+        command.extend(["-vn", "-c:a", "libmp3lame", "-q:a", "2"])
+    elif mode == "tovideo":
+        command.extend([
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-c:a", "aac", "-b:a", "128k", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        ])
     else:
         raise ValueError("Unsupported media tool mode.")
-    command.extend(["-progress", "pipe:1", "-nostats", str(target)])
+    if mode != "screenshot":
+        command.extend(["-progress", "pipe:1", "-nostats"])
+    command.append(str(target))
     return command
 
 
@@ -45,6 +85,7 @@ async def run_ffmpeg(
     mode: str,
     crf: int = DEFAULT_CRF,
     duration: float = 0,
+    options: dict[str, Any] | None = None,
     on_progress: Callable[[float], Awaitable[None]] | None = None,
     cancel_event: asyncio.Event | None = None,
 ) -> Path:
@@ -52,7 +93,7 @@ async def run_ffmpeg(
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("Could not find ffmpeg on PATH.")
-    command = build_ffmpeg_args(ffmpeg, source, target, mode, crf)
+    command = build_ffmpeg_args(ffmpeg, source, target, mode, crf, options)
     process = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,
@@ -221,3 +262,176 @@ async def handle_compress(event: Any, args: str, ctx: Any) -> Any:
 async def handle_convert(event: Any, args: str, ctx: Any) -> Any:
     """Queue an MP3 conversion task with ffmpeg."""
     return await _queue_media_tool(event, args, ctx, "convert")
+
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+def _split_first(raw: str) -> tuple[str, str]:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] in "\"'":
+        end = value.find(value[0], 1)
+        if end > 0:
+            return value[1:end].strip(), value[end + 1 :].strip()
+    first, _, rest = value.partition(" ")
+    return first.strip(), rest.strip()
+
+
+def _parse_seconds(raw: str) -> float:
+    value = raw.strip()
+    if ":" in value:
+        parts = value.split(":")
+        if len(parts) > 3 or any(not part.replace('.', '', 1).isdigit() for part in parts):
+            raise ValueError("invalid time")
+        total = 0.0
+        for part in parts:
+            total = total * 60 + float(part)
+        return total
+    if not value.replace('.', '', 1).isdigit():
+        raise ValueError("invalid time")
+    return float(value)
+
+
+async def _queue_extra_media_tool(event: Any, cmd: str, args: str, ctx: Any) -> Any:
+    from .download_tasks import DownloadOutput, _remember
+    from .handlers import _make_reporter, safe_edit, set_message_reaction
+    from .storage import format_bytes, resolve_safe_download_path
+
+    prefix = ctx.config.cmd_prefix
+    queue = ctx.queue
+    if queue is None:
+        await safe_edit(event, "The task queue is unavailable.")
+        return None
+    usages = {
+        "trim": f"Use `{prefix}trim <file> <start> <end>` (seconds or mm:ss).",
+        "screenshot": f"Use `{prefix}screenshot <file> [seconds]`.",
+        "resize": f"Use `{prefix}resize <file> <width>x<height>`.",
+        "toaudio": f"Use `{prefix}toaudio <file>`.",
+        "tovideo": f"Use `{prefix}tovideo <file>`.",
+    }
+    usage = usages[cmd]
+    raw = args.strip()
+    if not raw:
+        await safe_edit(event, usage)
+        return None
+    filename, rest = _split_first(raw)
+    options: dict[str, Any] = {}
+    display_name = filename
+    if cmd == "trim":
+        start_raw, _, end_raw = rest.partition(" ")
+        try:
+            start = _parse_seconds(start_raw)
+            end = _parse_seconds(end_raw)
+        except ValueError:
+            await safe_edit(event, usage)
+            return None
+        if start < 0 or end <= start:
+            await safe_edit(event, "The end time must be greater than the start time.")
+            return None
+        options = {"start": start, "end": end}
+    elif cmd == "screenshot":
+        try:
+            seek = _parse_seconds(rest) if rest else 1.0
+        except ValueError:
+            await safe_edit(event, usage)
+            return None
+        if seek < 0:
+            await safe_edit(event, "The time must be zero or greater.")
+            return None
+        options = {"seek": seek}
+    elif cmd == "resize":
+        match = re.fullmatch(r"(\d{1,4})[xX](\d{1,4})", rest.strip())
+        if match is None:
+            await safe_edit(event, usage)
+            return None
+        width, height = int(match.group(1)), int(match.group(2))
+        if not (16 <= width <= 4096 and 16 <= height <= 4096):
+            await safe_edit(event, "Use a width and height from 16 to 4096 pixels.")
+            return None
+        options = {"width": width, "height": height}
+    source = resolve_safe_download_path(ctx.config.download_dir, filename)
+    if source is None or not source.is_file():
+        await safe_edit(event, f"`{filename}` was not found in `{ctx.config.download_dir}`.")
+        return None
+    if cmd in {"toaudio"} and not (is_video_file(source) or is_audio_file(source)):
+        await safe_edit(event, f"Choose a video or audio file for `{prefix}toaudio`.")
+        return None
+    if cmd in {"tovideo"} and not (is_video_file(source) or source.suffix.lower() == ".gif"):
+        await safe_edit(event, f"Choose a video or GIF file for `{prefix}tovideo`.")
+        return None
+    if cmd == "resize" and not (
+        is_video_file(source) or source.suffix.lower() in IMAGE_EXTENSIONS
+    ):
+        await safe_edit(event, f"Choose a video or image file for `{prefix}resize`.")
+        return None
+    if shutil.which("ffmpeg") is None:
+        await safe_edit(event, "ffmpeg was not found on PATH. Install ffmpeg first.")
+        return None
+    if cmd == "trim":
+        target = source.with_name(f"{source.stem}.trim.mp4")
+    elif cmd == "screenshot":
+        target = source.with_name(f"{source.stem}.screenshot.jpg")
+    elif cmd == "resize":
+        suffix = source.suffix if source.suffix.lower() in IMAGE_EXTENSIONS else ".mp4"
+        target = source.with_name(f"{source.stem}.resized{suffix}")
+    elif cmd == "toaudio":
+        target = source.with_name(f"{source.stem}.mp3")
+        if target == source:
+            target = source.with_name(f"{source.stem}.audio.mp3")
+    else:
+        target = source.with_name(f"{source.stem}.mp4")
+        if target == source:
+            target = source.with_name(f"{source.stem}.converted.mp4")
+    duration = 0.0
+    if is_video_file(source):
+        meta = await probe_video(source)
+        if meta is not None:
+            duration = float(meta.duration)
+    if cmd == "trim":
+        duration = max(0.0, min(duration, float(options["end"]) - float(options["start"]))) if duration else 0.0
+
+    async def runner(task: Any) -> str:
+        reporter = _make_reporter(task, event)
+        await reporter.update(
+            ProgressSnapshot(stage="converting", filename=target.name, total=int(duration)), force=True,
+        )
+
+        async def progress(seconds: float) -> None:
+            if task.cancel_event.is_set():
+                raise asyncio.CancelledError
+            await reporter.update(ProgressSnapshot(
+                stage="converting", filename=target.name,
+                downloaded=int(seconds), total=int(duration),
+            ))
+
+        await run_ffmpeg(
+            source, target, mode=cmd, duration=duration, options=options,
+            on_progress=progress, cancel_event=task.cancel_event,
+        )
+        saved = _remember(DownloadOutput(target), ctx.config.download_dir)
+        if saved is not None:
+            task.download_output = saved
+        return f"Completed task `{task.id}`: `{_clip(target.name, 80)}` ({format_bytes(target.stat().st_size)})"
+
+    async def on_finish(summary: str) -> None:
+        if task.status == "completed":
+            await set_message_reaction(ctx, event, "✅")
+        elif task.status == "failed":
+            await set_message_reaction(ctx, event, "❌")
+        await safe_edit(event, summary)
+        from .activity_log import log_task_finished
+
+        await log_task_finished(ctx, event, task, summary)
+
+    task = queue.submit(cmd, display_name, runner, on_finish=on_finish)
+    from .activity_log import log_task_queued
+
+    await log_task_queued(ctx, event, task)
+    await set_message_reaction(ctx, event, "👀")
+    await safe_edit(event, f"Queued {cmd} task `{task.id}` for `{_clip(source.name, 80)}`.")
+    return task
+
+
+async def handle_extra_media(event: Any, cmd: str, args: str, ctx: Any) -> Any:
+    """Queue one of the extra ffmpeg edit tasks."""
+    return await _queue_extra_media_tool(event, cmd, args, ctx)

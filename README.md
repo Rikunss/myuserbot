@@ -67,6 +67,11 @@ Run the start command from the project folder and sign in when prompted. Send `.
 | `.pmpermit [on\|off]`, `.approve [id]`, `.disapprove [id]`, `.block [id]`, `.unblock [id]`, `.listapproved` | Protect private messages: approve, block, or list unknown senders. |
 | `.schedule <time> <text>`, `.addsnip`, `.addfilter` | Send a message later, or save `$word` snips and per-chat keyword replies. |
 | `.purge`, `.ban`, `.unban`, `.kick`, `.mute`, `.unmute`, `.warn`, `.warns`, `.resetwarns`, `.addblacklist`, `.remblacklist`, `.listblacklist` | Basic group moderation for the owner. |
+| `.afk [reason\|off\|status]`, `.remind <time> <text>`, `.autodelete <seconds\|off\|status>` | Away replies, reminders, and auto-delete for command messages. |
+| `.setwelcome`, `.welcome`, `.setgoodbye`, `.goodbye`, `.antispam`, `.antilink`, `.antiforward`, `.antichannel`, `.antiflood` | Group greetings and anti-spam settings. |
+| `.save <name> <text>`, `.get <name>`, `.notes`, `.clear <name>` | Per-chat `#name` notes. |
+| `.id`, `.whois`, `.adminlist`, `.promote`, `.demote`, `.pin`, `.unpin`, `.lock`, `.unlock` | Group info and admin actions for the owner. |
+| `.trim <file> <start> <end>`, `.screenshot <file> [seconds]`, `.resize <file> <width>x<height>`, `.toaudio <file>`, `.tovideo <file>` | More ffmpeg tools for files in `DOWNLOAD_DIR`. |
 | `.sys`, `.ping`, `.speedtest`, `.logs`, `.restart` | Check or manage the userbot. |
 | `.profile` | Show the signed-in account's profile or the profile of a replied-to sender. |
 
@@ -99,6 +104,55 @@ All moderation commands are owner-only and work in groups and supergroups where 
 - `.ban [user_id] [reason]`, `.unban [user_id]`, `.kick [user_id]`, `.mute [user_id]`, `.unmute [user_id]`: use Telethon `edit_permissions`.
 - `.warn [user_id] [reason]`, `.warns [user_id]`, `.resetwarns [user_id]`: 3 warnings in the same chat ban the user.
 - `.addblacklist <word>`, `.remblacklist <word>`, `.listblacklist`: messages from other users that contain a blacklisted word are deleted and logged to the `.setlog` chat.
+
+### AFK
+
+Send `.afk [reason]` to set an away status; `.afk` alone uses "Away from keyboard". While AFK is on, the bot replies once per private chat, mention, or reply to your messages with the reason and start time. The same chat gets at most one auto-reply every 60 seconds. Send `.afk off` to stop it, or `.afk status` to check it. Any normal message you send clears AFK automatically. All AFK changes and auto-replies go to the `.setlog` chat.
+
+### Group greetings and anti-spam
+
+Greetings work in groups and supergroups through Telegram join and leave events.
+
+- `.setwelcome <text>` and `.setgoodbye <text>` save and enable the messages. Add `off` to disable one. Defaults: `Welcome {mention} to {chat}!` and `Goodbye {name}!`.
+- Placeholders: `{name}`, `{mention}`, `{id}`, `{chat}`, and `{count}` (number of users in the event).
+- `.welcome on|off|status` and `.goodbye on|off|status` control each message. Both are off by default.
+- `.antispam` shows the current anti-spam settings for the chat.
+- `.antilink on|off`, `.antiforward on|off`, and `.antichannel on|off` toggle each filter.
+- `.antiflood <messages> [seconds]` sets a message limit (1-20 messages per 1-120 seconds, default window 10 seconds). `.antiflood off` disables it.
+- All anti-spam filters are off by default. A violation deletes the message and adds a warning; 3 warnings ban the user. Group admins are exempt. Each violation is logged to `.setlog`.
+
+### Per-chat notes
+
+Send `.save <name> <text>`, or reply to a message with `.save <name>`, to save a note for the current chat. Other users get the note when they type `#name` in that chat. Names use 1-32 lowercase letters, numbers, or `_`; a note can hold up to 3500 characters. Use `.get <name>` to show a note, `.notes` to list them, and `.clear <name>` to remove one. Notes are stored in `state.db`.
+
+### Group info and admin actions
+
+All of these commands are owner-only.
+
+- `.id` shows the chat ID, your ID, the message ID, and IDs from a replied-to message.
+- `.whois [user_id|@username]` or reply to a message shows a user's name, username, ID, and admin status in the group.
+- `.adminlist` lists group admins.
+- `.promote` and `.demote` change admin status for a replied user, ID, or `@username`.
+- `.pin` and `.unpin` reply to the target message. `.lock` stops members from sending messages; `.unlock` allows them again.
+- Admin actions need the userbot to be an admin. Failures return a clear error and go to the `.setlog` chat.
+
+### Reminders
+
+Send `.remind <time> <text>`, or reply to a message with `.remind <time>`, to get a reminder in the same chat that mentions the owner and replies to the command message. Time formats match `.schedule` (`30s`, `5m`, `2h`, `1d`, `1h30m`). Reminders last up to 30 days, with at most 50 active at once. Reminders are kept in memory, so a restart cancels them.
+
+### Auto-delete
+
+Send `.autodelete <seconds>` in a chat to delete command messages after 1-300 seconds. Most commands edit the command message into the bot reply, so both disappear together. Use `.autodelete off` to stop, and `.autodelete status` to check the delay. The setting is saved in `state.db` per chat; pending deletes are cancelled when the bot stops.
+
+### Extra ffmpeg tools
+
+These commands work on files in `DOWNLOAD_DIR`, run through the task queue, and keep the original file. FFmpeg must be on `PATH`.
+
+- `.trim <file> <start> <end>` cuts a video or audio file (seconds or `mm:ss`) into `<name>.trim.mp4`.
+- `.screenshot <file> [seconds]` saves one JPEG frame as `<name>.screenshot.jpg` (default 1 second).
+- `.resize <file> <width>x<height>` scales a video or image (16-4096 pixels) to `<name>.resized.mp4` or `<name>.resized.jpg`/`.png` etc.
+- `.toaudio <file>` converts a video or audio file to MP3.
+- `.tovideo <file>` converts a video or GIF to MP4 (`.converted.mp4` when the input is already `.mp4`).
 
 ### Activity log
 

@@ -14,6 +14,7 @@ from .activity_log import code_value, load_log_chat, log_activity
 from .auth import resolve_owner_id
 from .backup import apply_pending_restore
 from .config import Config, ConfigError, ensure_not_root, resolve_aria2_secret, setup_logging
+from .extras import handle_chat_action
 from .fileserver import FileServer, LinkStore
 from .handlers import AppContext, dispatch_message, resume_interrupted_tasks
 from .inline_bot import start_inline_bot
@@ -118,6 +119,7 @@ async def run_bot() -> int:
     )
     ctx.log_chat_id = load_log_chat(config.db_path)
     ctx.pm_permit_enabled = load_pm_enabled(config.db_path)
+    ctx.self_username = getattr(me, "username", None)
 
     async def _log_link_download(info: dict) -> None:
         detail = (
@@ -142,6 +144,13 @@ async def run_bot() -> int:
             await dispatch_message(event, ctx)
         except Exception:
             logger.exception("Unexpected error while processing a message.")
+
+    @client.on(events.ChatAction())
+    async def _on_chat_action(event: events.ChatAction.Event) -> None:
+        try:
+            await handle_chat_action(event, ctx)
+        except Exception:
+            logger.exception("Unexpected error while processing a chat action.")
 
     loop = asyncio.get_running_loop()
     for sig_name in ("SIGINT", "SIGTERM"):
@@ -204,6 +213,11 @@ async def run_bot() -> int:
             deletion.cancel()
         if pending_deletions:
             await asyncio.gather(*pending_deletions, return_exceptions=True)
+        extra_tasks = (*ctx.autodelete_tasks, *ctx.reminders.values())
+        for task in extra_tasks:
+            task.cancel()
+        if extra_tasks:
+            await asyncio.gather(*extra_tasks, return_exceptions=True)
         await fileserver.stop()
         await mirror_client.close()
         if client.is_connected():
