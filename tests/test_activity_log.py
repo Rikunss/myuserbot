@@ -20,6 +20,7 @@ from bot.activity_log import (
     chat_label,
     format_activity,
     load_log_chat,
+    log_activity,
     log_task_finished,
     log_task_queued,
     person_label,
@@ -191,6 +192,13 @@ class ActivityLogTests(unittest.IsolatedAsyncioTestCase):
         failed = self.ctx.client.send_message.await_args.args[1]
         self.assertIn("Tugas gagal", failed)
         self.assertIn("disk penuh", failed)
+
+    async def test_activity_log_survives_cancelled_send(self) -> None:
+        self.ctx.log_chat_id = -100555
+        self.ctx.client = SimpleNamespace(
+            send_message=AsyncMock(side_effect=asyncio.CancelledError()),
+        )
+        self.assertFalse(await log_activity(self.ctx, action="Bot berhenti", detail="Restart diminta."))
 
     async def test_setlog_off_stops_logging(self) -> None:
         owner = SimpleNamespace(first_name="Budi", username="budi")

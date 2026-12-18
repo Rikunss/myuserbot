@@ -172,17 +172,20 @@ async def run_bot() -> int:
             {client_task, stop_task},
             return_when=asyncio.FIRST_COMPLETED,
         )
-        for task in pending:
-            task.cancel()
         if stop_task in done:
             logger.info("Received a stop signal. Shutting down the userbot...")
-            await log_activity(
-                ctx,
-                action="Bot berhenti",
-                detail="Restart diminta." if ctx.restart_requested else "Menerima sinyal berhenti.",
-                status="berhasil",
-            )
+            try:
+                await log_activity(
+                    ctx,
+                    action="Bot berhenti",
+                    detail="Restart diminta." if ctx.restart_requested else "Menerima sinyal berhenti.",
+                    status="berhasil",
+                )
+            except (Exception, asyncio.CancelledError):
+                logger.warning("Could not send the shutdown activity log.")
             await client.disconnect()
+        for task in pending:
+            task.cancel()
     finally:
         await queue.stop()
         lookup = ctx.inline_info_lookup

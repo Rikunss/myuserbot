@@ -251,7 +251,7 @@ async def send_activity(ctx: Any, text: str) -> bool:
         await asyncio.wait_for(
             send(target, text, link_preview=False), timeout=ACTIVITY_TIMEOUT,
         )
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         logger.warning(
             "Could not send an activity log to chat %s (%s).", target, type(exc).__name__,
         )
