@@ -142,6 +142,7 @@ Interactive controls in the companion bot:
 - In **History**, failed tasks have **Retry** and **Error**. Completed tasks with a saved file have **Upload** and **Link**.
 - Granted users get buttons for their own downloads and magnet file selection.
 - Inline search: type `@your_bot file <keyword>` to find files in `DOWNLOAD_DIR`, or `@your_bot yt <keyword>` to search YouTube.
+- The bot reacts with 👀 when a task enters the queue, ✅ when it finishes, and ❌ when it fails.
 
 ### Custom dashboard photo or GIF
 
