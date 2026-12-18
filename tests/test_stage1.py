@@ -278,6 +278,7 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
                 "Tasks": "`!history [count]`",
                 "Direct Links": "`!unlink <id>`",
                 "Command Access": "`!grant <user_id> <commands>`",
+                "Auto-reply & Moderation": "`!schedule <time> <text|reply>`",
             }
             self.assertEqual(list(buttons), ["Tasks", "Files", "Links", "System", "Access", "Help", "Pause queue"])
             denied = await press(buttons["Help"], sender_id=7)

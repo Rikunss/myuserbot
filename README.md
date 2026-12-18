@@ -65,6 +65,8 @@ Run the start command from the project folder and sign in when prompted. Send `.
 | `.update [status]`, `.backup <passphrase>`, `.restore <passphrase>` | Pull updates from git, or back up and restore the state files. |
 | `.setlog [off\|status]` | Send detailed bot activity logs to the current chat. Works in any chat. |
 | `.pmpermit [on\|off]`, `.approve [id]`, `.disapprove [id]`, `.block [id]`, `.unblock [id]`, `.listapproved` | Protect private messages: approve, block, or list unknown senders. |
+| `.schedule <time> <text>`, `.addsnip`, `.addfilter` | Send a message later, or save `$word` snips and per-chat keyword replies. |
+| `.purge`, `.ban`, `.unban`, `.kick`, `.mute`, `.unmute`, `.warn`, `.warns`, `.resetwarns`, `.addblacklist`, `.remblacklist`, `.listblacklist` | Basic group moderation for the owner. |
 | `.sys`, `.ping`, `.speedtest`, `.logs`, `.restart` | Check or manage the userbot. |
 | `.profile` | Show the signed-in account's profile or the profile of a replied-to sender. |
 
@@ -82,6 +84,21 @@ Send `.pmpermit on` to protect private messages. When an unknown user sends a pr
 - `.listapproved`: show approved users.
 - `.pmpermit` shows the current status; `.pmpermit off` disables PM Permit.
 - Settings, approved users, and blocked users are saved in `state.db` and stay after a restart. Every PM Permit action is sent to the `.setlog` chat.
+
+### Scheduled messages, snips, and filters
+
+Send `.schedule 5m Hello` to post a text later, or reply to a message with `.schedule 2h` to post its text or caption. Time formats are seconds (`90`), `30s`, `5m`, `2h`, `1d`, or combined like `1h30m` (maximum 365 days). Telegram stores scheduled messages on its server, so they stay on schedule even if the userbot restarts.
+
+Snips are global for the owner: reply to a message with `.addsnip hi` (optionally add a file from `DOWNLOAD_DIR`: `.addsnip hi note.txt`), then type `$hi` in any chat to send it. Manage them with `.remsnip <word>` and `.listsnip`. Filters work per chat for messages from other users: `.addfilter welcome`, `.remfilter welcome`, `.listfilter`. Matching messages get the saved reply, including the optional local file.
+
+### Group moderation
+
+All moderation commands are owner-only and work in groups and supergroups where the userbot is an admin. Reply to a user or pass an ID.
+
+- `.purge`: reply to the first message to delete it and the messages after it up to the command (maximum 100).
+- `.ban [user_id] [reason]`, `.unban [user_id]`, `.kick [user_id]`, `.mute [user_id]`, `.unmute [user_id]`: use Telethon `edit_permissions`.
+- `.warn [user_id] [reason]`, `.warns [user_id]`, `.resetwarns [user_id]`: 3 warnings in the same chat ban the user.
+- `.addblacklist <word>`, `.remblacklist <word>`, `.listblacklist`: messages from other users that contain a blacklisted word are deleted and logged to the `.setlog` chat.
 
 ### Activity log
 

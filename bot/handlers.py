@@ -326,6 +326,16 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
             f"`{p}access [page]` — View users and revoke access from the menu\n"
             f"Reply to a user's message to use `{p}grant` or `{p}revoke` without their ID.",
         ),
+        "autoreply": (
+            "Auto-reply & Moderation",
+            f"`{p}schedule <time> <text|reply>` — Send a message later (`30s`, `5m`, `2h`)\n"
+            f"`{p}addsnip <word> [file]`, `{p}remsnip`, `{p}listsnip` — Save or list `$word` snips\n"
+            f"`{p}addfilter <word> [file]`, `{p}remfilter`, `{p}listfilter` — Per-chat keyword replies\n"
+            f"`{p}purge` — Reply to delete messages up to this command\n"
+            f"`{p}ban|unban|kick|mute|unmute [user_id]` — Manage group members\n"
+            f"`{p}warn|warns|resetwarns [user_id]` — 3 warnings auto-ban\n"
+            f"`{p}addblacklist|remblacklist|listblacklist <word>` — Delete banned-word messages",
+        ),
     }
 
 
@@ -1776,6 +1786,13 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         return False
     parsed = parse_command(getattr(event, "raw_text", None), ctx.config.cmd_prefix)
     if parsed is None:
+        from .moderation import handle_moderation
+
+        if await handle_moderation(event, ctx):
+            return False
+        from .autoreply import handle_autoreply
+
+        await handle_autoreply(event, ctx)
         return False
 
     cmd, args = parsed
@@ -1814,6 +1831,24 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         from .pm_permit import handle_pm_command
 
         await handle_pm_command(event, cmd, args, ctx)
+        return True
+    if owner and cmd == "schedule":
+        from .scheduling import handle_schedule
+
+        await handle_schedule(event, args, ctx)
+        return True
+    if owner and cmd in {"addsnip", "remsnip", "listsnip", "addfilter", "remfilter", "listfilter"}:
+        from .autoreply import handle_autoreply_command
+
+        await handle_autoreply_command(event, cmd, args, ctx)
+        return True
+    if owner and cmd in {
+        "purge", "ban", "unban", "kick", "mute", "unmute", "warn", "warns", "resetwarns",
+        "addblacklist", "remblacklist", "listblacklist",
+    }:
+        from .moderation import handle_moderation_command
+
+        await handle_moderation_command(event, cmd, args, ctx)
         return True
     if owner and cmd in {"grant", "revoke", "access"}:
         await handle_access(event, cmd, args, ctx)
