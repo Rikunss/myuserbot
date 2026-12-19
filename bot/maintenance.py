@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .activity_log import log_activity
-from .backup import BackupError, build_backup_zip, encrypt_bytes
+from .backup import build_backup_zip, encrypt_bytes
 from .scheduling import parse_duration
 from .settings import get_setting, set_setting
 from .storage import (
@@ -133,23 +133,42 @@ def night_window_active(when: Any, start: str, end: str) -> bool:
     return current >= start_m or current < end_m
 
 
+def _pause_queue_for_ops(ctx: Any, flag: str) -> None:
+    """Pause the queue for a maintenance reason without claiming a manual pause."""
+    setattr(ctx, flag, True)
+    queue = getattr(ctx, "queue", None)
+    if queue is None or queue.paused:
+        return
+    queue.pause()
+    ctx.queue_pause_owned = True
+
+
+def _resume_queue_if_unblocked(ctx: Any) -> bool:
+    """Resume the queue only when no maintenance reason is active and the bot paused it."""
+    if getattr(ctx, "night_paused", False) or getattr(ctx, "storage_paused", False):
+        return False
+    queue = getattr(ctx, "queue", None)
+    if queue is None or not getattr(ctx, "queue_pause_owned", False):
+        return False
+    ctx.queue_pause_owned = False
+    queue.resume()
+    return True
+
+
 async def apply_night_mode(ctx: Any, *, now: datetime | None = None) -> str:
     """Pause the queue outside the night window, and resume it inside the window."""
     settings = get_night_settings(ctx.config.db_path)
-    queue = getattr(ctx, "queue", None)
     if not settings["enabled"]:
         if getattr(ctx, "night_paused", False):
             ctx.night_paused = False
-            if queue is not None:
-                queue.resume()
+            _resume_queue_if_unblocked(ctx)
         return "off"
     current = now or datetime.now()
     active = night_window_active(current, settings["start"], settings["end"])
     if not active:
-        if not getattr(ctx, "night_paused", False):
-            ctx.night_paused = True
-            if queue is not None:
-                queue.pause()
+        first_pause = not getattr(ctx, "night_paused", False)
+        _pause_queue_for_ops(ctx, "night_paused")
+        if first_pause:
             await log_activity(
                 ctx, action="Mode malam: antrean dijeda",
                 detail=f"Jendela: `{settings['start']}-{settings['end']}`",
@@ -157,13 +176,14 @@ async def apply_night_mode(ctx: Any, *, now: datetime | None = None) -> str:
         return "paused"
     if getattr(ctx, "night_paused", False):
         ctx.night_paused = False
-        if queue is not None:
-            queue.resume()
-        await log_activity(
-            ctx, action="Mode malam: antrean dilanjutkan",
-            detail=f"Jendela: `{settings['start']}-{settings['end']}`",
-        )
-        return "resumed"
+        if _resume_queue_if_unblocked(ctx):
+            await log_activity(
+                ctx, action="Mode malam: antrean dilanjutkan",
+                detail=f"Jendela: `{settings['start']}-{settings['end']}`",
+            )
+            return "resumed"
+        if getattr(ctx, "storage_paused", False):
+            return "paused"
     return "active"
 
 
@@ -214,9 +234,6 @@ async def run_autobackup(ctx: Any) -> bool:
         sent = await asyncio.wait_for(
             send_file(ctx.self_id, str(path), caption=caption, force_document=True), timeout=180,
         )
-    except (BackupError, OSError) as exc:
-        logger.warning("Auto-backup failed (%s).", type(exc).__name__)
-        return False
     except Exception as exc:
         logger.warning("Auto-backup failed (%s).", type(exc).__name__)
         return False
@@ -366,10 +383,9 @@ async def storage_guard_tick(ctx: Any) -> str:
     required = int(min_free_gb * 1024 ** 3)
     queue = getattr(ctx, "queue", None)
     if info.free < required:
-        if not getattr(ctx, "storage_paused", False):
-            ctx.storage_paused = True
-            if queue is not None:
-                queue.pause()
+        first_pause = not getattr(ctx, "storage_paused", False)
+        _pause_queue_for_ops(ctx, "storage_paused")
+        if first_pause:
             await notify_owner(
                 ctx,
                 "**Storage guard** — free space is low: "
@@ -384,13 +400,18 @@ async def storage_guard_tick(ctx: Any) -> str:
     resume_at = required + max(100 * 1024 * 1024, required // 10)
     if getattr(ctx, "storage_paused", False) and info.free >= resume_at:
         ctx.storage_paused = False
-        if queue is not None:
-            queue.resume()
-        await notify_owner(
-            ctx,
-            f"**Storage guard** — free space recovered: `{format_bytes(info.free)}`. The queue is running again.",
-        )
-        await log_activity(ctx, action="Storage guard: antrean dilanjutkan", detail=f"Sisa: `{format_bytes(info.free)}`")
+        if _resume_queue_if_unblocked(ctx):
+            await notify_owner(
+                ctx,
+                f"**Storage guard** — free space recovered: `{format_bytes(info.free)}`. The queue is running again.",
+            )
+            await log_activity(ctx, action="Storage guard: antrean dilanjutkan", detail=f"Sisa: `{format_bytes(info.free)}`")
+        else:
+            await notify_owner(
+                ctx,
+                f"**Storage guard** — free space recovered: `{format_bytes(info.free)}`. The queue stays paused.",
+            )
+            await log_activity(ctx, action="Storage guard: ruang pulih", detail=f"Sisa: `{format_bytes(info.free)}`")
         return "resumed"
     return "paused" if getattr(ctx, "storage_paused", False) else "ok"
 
@@ -729,9 +750,7 @@ async def _handle_nightonly(event: Any, args: str, ctx: Any) -> None:
         resumed = False
         if getattr(ctx, "night_paused", False):
             ctx.night_paused = False
-            if ctx.queue is not None:
-                ctx.queue.resume()
-            resumed = True
+            resumed = _resume_queue_if_unblocked(ctx)
         await safe_edit(event, "Night-only downloads are off." + (" The queue is running again." if resumed else ""))
         return
     if lowered == "on":

@@ -77,6 +77,7 @@ Run the start command from the project folder and sign in when prompted. Send `.
 | `.find <keyword>`, `.export <chat> [limit] [--media]` | Search messages across chats and export a chat to a zip in Saved Messages. |
 | `.captcha on\|off\|status`, `.rss add\|list\|del` | Verify new group members and watch RSS/YouTube feeds. |
 | `.autobackup`, `.autocompress`, `.speedlimit`, `.nightonly`, `.storage`, `.clean`, `.health` | Scheduled backups, upload compression, speed limits, night mode, cleanup, and health checks. |
+| `.azan <tempat>` | Today's prayer schedule for a city or district in Indonesia (for example `.azan tangerang` or `.azan tigaraksa`). |
 | `.sys`, `.ping`, `.speedtest`, `.logs`, `.restart` | Check or manage the userbot. |
 | `.profile` | Show the signed-in account's profile or the profile of a replied-to sender. |
 
@@ -201,6 +202,14 @@ These commands work on files in `DOWNLOAD_DIR`, run through the task queue, and 
 ### Health watchdog
 
 `.health` shows RAM, disk free space, battery, and queue state. While running, the bot sends one alert per issue (low RAM, low disk, or battery at 15% or lower and not charging) and repeats at most once per hour.
+
+### Prayer times
+
+Send `.azan <tempat>` to get today's prayer schedule for a city or district in Indonesia. Examples: `.azan tangerang`, `.azan kab tangerang`, `.azan kota bandung`, and `.azan tigaraksa`.
+
+- For cities and regencies, the bot uses official Kemenag RI schedules from the free myQuran API (`api.myquran.com`).
+- For districts or places not in the city list (such as Tigaraksa), the bot looks up coordinates with OpenStreetMap Nominatim and calculates times with the Aladhan API using the Kemenag method (method 20). These times are estimates and can differ by a few minutes from the nearest city schedule.
+- The reply shows Imsak, Subuh, Terbit, Dhuha (when available), Dzuhur, Ashar, Maghrib, Isya, the date, and the source. Internet access is needed; no API key is required.
 
 ### Activity log
 

@@ -363,9 +363,13 @@ async def handle_export(event: Any, args: str, ctx: Any) -> None:
                         downloaded = None
                     if downloaded and Path(downloaded).is_file():
                         path = Path(downloaded)
-                        media_file = path.name
-                        media_files += 1
-                        media_bytes += path.stat().st_size
+                        size = path.stat().st_size
+                        if size > MAX_EXPORT_MEDIA_BYTES or media_bytes + size > MAX_EXPORT_MEDIA_BYTES:
+                            path.unlink(missing_ok=True)
+                        else:
+                            media_file = path.name
+                            media_files += 1
+                            media_bytes += size
             records.append(_record_message(message, media_file=media_file))
             if index % 25 == 0:
                 await safe_edit(event, f"Exporting `{title}`: {index}/{len(messages)}...")

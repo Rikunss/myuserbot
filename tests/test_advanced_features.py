@@ -43,7 +43,6 @@ from bot.inline_bot import INLINE_QUERY_PATTERN
 from bot.maintenance import (
     apply_night_mode,
     autobackup_tick,
-    clean_temp,
     get_autobackup,
     get_night_settings,
     get_speed_limit,
@@ -781,6 +780,44 @@ class AdvancedFeatureTests(unittest.IsolatedAsyncioTestCase):
         alert_text = self.client.send_message.await_args.args[1]
         self.assertIn("Health alert", alert_text)
         self.assertIn("Battery", alert_text)
+
+    async def test_night_and_storage_pause_do_not_fight(self) -> None:
+        queue = FakeQueue()
+        ctx = AppContext(
+            config=replace(self.config, min_free_gb=1.0), owner_id=42, self_id=42,
+            started_at=time.monotonic(), stop_event=asyncio.Event(), client=self.client, queue=queue,
+        )
+        night = FakeMessage(".nightonly 22:00-06:00")
+        await dispatch_message(night, ctx)
+        day = datetime(2026, 12, 19, 12, 0)
+        low = SimpleNamespace(free=100, total=4 * 1024 ** 4, used=0)
+        high = SimpleNamespace(free=5 * 1024 ** 3, total=4 * 1024 ** 4, used=0)
+        self.assertEqual(await apply_night_mode(ctx, now=day), "paused")
+        self.assertTrue(queue.paused)
+        self.assertTrue(ctx.queue_pause_owned)
+        with patch("bot.maintenance.get_storage_info", return_value=low):
+            self.assertEqual(await storage_guard_tick(ctx), "paused")
+        self.assertTrue(ctx.storage_paused)
+        with patch("bot.maintenance.get_storage_info", return_value=high):
+            self.assertEqual(await storage_guard_tick(ctx), "resumed")
+        self.assertFalse(ctx.storage_paused)
+        self.assertTrue(queue.paused)
+        queue.resume()
+        self.assertEqual(await apply_night_mode(ctx, now=day), "paused")
+        self.assertTrue(queue.paused)
+        self.assertEqual(await apply_night_mode(ctx, now=datetime(2026, 12, 19, 23, 0)), "resumed")
+        self.assertFalse(queue.paused)
+
+        manual_queue = FakeQueue()
+        manual_ctx = AppContext(
+            config=replace(self.config, min_free_gb=0), owner_id=42, self_id=42,
+            started_at=time.monotonic(), stop_event=asyncio.Event(), client=self.client, queue=manual_queue,
+        )
+        manual_queue.pause()
+        self.assertEqual(await apply_night_mode(manual_ctx, now=day), "paused")
+        self.assertEqual(await apply_night_mode(manual_ctx, now=datetime(2026, 12, 19, 23, 0)), "active")
+        self.assertTrue(manual_queue.paused)
+        self.assertEqual(manual_queue.resume_count, 0)
 
     async def test_help_lists_advanced_commands_and_inline_query(self) -> None:
         text = build_help_text(".")

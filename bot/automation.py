@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 from .activity_log import log_activity, person_label
-from .settings import get_setting, set_setting
 from .ytdl import DEFAULT_MAX_RESOLUTION, YtdlError, is_explicit_playlist_url, is_youtube_url, is_ytdlp_url, parse_resolution
 
 logger = logging.getLogger("userbot.automation")
@@ -387,6 +386,8 @@ async def queue_auto_download(ctx: Any, url: str, resolution: int = DEFAULT_MAX_
             await safe_edit(progress, "Auto-download could not start.")
         return False
     if task is None:
+        if callable(getattr(progress, "edit", None)):
+            await safe_edit(progress, "Auto-download could not start.")
         return False
     await log_activity(
         ctx, action="Auto-download: link masuk antrean",

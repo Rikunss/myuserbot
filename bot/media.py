@@ -201,33 +201,3 @@ async def probe_video(path: Path, timeout: float = 15.0) -> VideoMeta | None:
     if width <= 0 or height <= 0:
         return None
     return VideoMeta(duration=max(0, int(round(duration_f))), width=width, height=height)
-
-
-async def remux_copy(src: Path, dst: Path) -> Path:
-    """Remux the container with ffmpeg -c copy to preserve the encoding."""
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("Could not find ffmpeg on PATH.")
-
-    cmd = [
-        ffmpeg,
-        "-y",
-        "-i",
-        str(src),
-        "-c",
-        "copy",
-    ]
-    if dst.suffix.lower() == ".mp4":
-        cmd.extend(["-movflags", "+faststart"])
-    cmd.append(str(dst))
-
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        err = stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"FFmpeg remux failed ({err[-300:]}).")
-    return dst

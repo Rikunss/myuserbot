@@ -23,7 +23,7 @@ from bot.magnet_menu import MagnetSelection, handle_magnet_button, handle_magnet
 from bot.media import prepare_upload_paths, split_file
 from bot.mirror import Aria2Client, TorrentFile, download_via_aria2
 from bot.queue import TaskQueue
-from bot.storage import check_min_free_space, delete_download, list_downloads, resolve_safe_download_path
+from bot.storage import delete_download, list_downloads, resolve_safe_download_path
 
 
 class FakeEvent:

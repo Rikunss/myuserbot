@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 import sys
 import tempfile
@@ -281,6 +280,7 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
                 "Auto-reply & Moderation": "`!schedule <time> <text|reply>`",
                 "Group & Extras": "`!afk [reason|off]`",
                 "Automation & Ops": "`!autoforward <src> <dst>",
+                "Prayer Times": "`!azan <tempat>`",
             }
             self.assertEqual(list(buttons), ["Tasks", "Files", "Links", "System", "Access", "Help", "Pause queue"])
             denied = await press(buttons["Help"], sender_id=7)

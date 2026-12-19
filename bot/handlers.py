@@ -133,6 +133,7 @@ class AppContext:
     health_alerts: dict[str, float] = field(default_factory=dict)
     night_paused: bool = False
     storage_paused: bool = False
+    queue_pause_owned: bool = False
     last_health_check: float = 0.0
     command_grants: CommandGrants = field(init=False)
 
@@ -329,6 +330,10 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
             f"`{p}autobackup <interval> [keep N]|off|status`, `{p}autocompress on|off|status`\n"
             f"`{p}storage`, `{p}clean [--days N] [--dry-run]`, `{p}health`, `{p}speedlimit <rate|off>`, "
             f"`{p}nightonly on|off|<start>-<end>|status`",
+        ),
+        "prayer": (
+            "Prayer Times",
+            f"`{p}azan <tempat>` — Jadwal sholat hari ini untuk kota/kecamatan di Indonesia (contoh `{p}azan tangerang`)",
         ),
     }
 
@@ -797,6 +802,17 @@ async def handle_mirror(
 
     async def fetch(task: TaskRecord, reporter: ProgressReporter, fresh: bool) -> DownloadOutput:
         assert ctx.mirror is not None
+        from .maintenance import apply_aria2_rate, get_speed_limit
+
+        rate_limit = get_speed_limit(ctx.config.db_path)
+        if rate_limit:
+            ensure_daemon = getattr(ctx.mirror, "ensure_daemon", None)
+            try:
+                if callable(ensure_daemon):
+                    await ensure_daemon()
+                await apply_aria2_rate(ctx, rate_limit)
+            except Exception as exc:
+                logger.warning("Could not apply the aria2 speed limit (%s).", type(exc).__name__)
         download_dir = ctx.config.download_dir
         selected_paths: list[Path] = []
         if is_magnet or fresh or delegated:
@@ -2030,6 +2046,11 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         from .rss import handle_rss_command
 
         await handle_rss_command(event, args, ctx)
+        return True
+    if owner and cmd == "azan":
+        from .azan import handle_azan
+
+        await handle_azan(event, args, ctx)
         return True
     if owner and cmd in {
         "id", "whois", "adminlist", "promote", "demote", "pin", "unpin", "lock", "unlock",

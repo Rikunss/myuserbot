@@ -320,6 +320,14 @@ async def run_captcha_expiry(ctx: Any, *, now: float | None = None) -> int:
             )
         else:
             logger.warning("Could not remove unverified user %s from %s (%s).", user_id, chat_id, error)
+            restored, _unmute_error = await _edit_permissions(ctx, chat_id, user_id, send_messages=True)
+            if restored:
+                await log_activity(
+                    ctx, action="Captcha: gagal mengeluarkan pengguna",
+                    user={"id": user_id, "label": f"ID {user_id}", "role": "Pengguna"},
+                    detail=f"Chat: `{chat_id}` · Hak kirim dipulihkan agar anggota tidak terkunci.",
+                    status="gagal",
+                )
     return removed
 
 
