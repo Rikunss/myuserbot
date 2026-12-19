@@ -31,6 +31,12 @@ DEFAULT_FLOOD_WINDOW = 10
 MAX_REMINDER_SECONDS = 30 * 24 * 3600
 MAX_REMINDERS = 50
 MAX_AUTODELETE_SECONDS = 300
+MIN_RECURRING_SECONDS = 60
+MAX_RECURRING_SECONDS = 30 * 24 * 3600
+MAX_RECURRING_MESSAGES = 20
+MAX_TODOS = 100
+MAX_TODO_CHARS = 500
+MAX_TODOS_LISTED = 30
 SETUP_SQL = (
     "CREATE TABLE IF NOT EXISTS afk_state ("
     "user_id INTEGER PRIMARY KEY, reason TEXT NOT NULL, started_at REAL NOT NULL)",
@@ -46,6 +52,15 @@ SETUP_SQL = (
     "created_at REAL NOT NULL, PRIMARY KEY(chat_id, name))",
     "CREATE TABLE IF NOT EXISTS chat_autodelete ("
     "chat_id INTEGER PRIMARY KEY, seconds INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS reminders ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, "
+    "message_id INTEGER, text TEXT NOT NULL, due_at REAL NOT NULL, created_at REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS recurring_messages ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, "
+    "text TEXT NOT NULL, interval_seconds INTEGER NOT NULL, next_at REAL NOT NULL, created_at REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS todos ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, "
+    "text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL)",
 )
 
 
@@ -790,19 +805,193 @@ async def _send_reminder(
     )
 
 
+def list_reminders(db_path: Path, user_id: int) -> list[dict[str, Any]]:
+    try:
+        conn = _connect(db_path)
+        try:
+            with conn:
+                _setup(conn)
+                rows = conn.execute(
+                    "SELECT id, user_id, chat_id, message_id, text, due_at FROM reminders "
+                    "WHERE user_id = ? ORDER BY due_at ASC, id ASC", (int(user_id),),
+                ).fetchall()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return []
+    return [
+        {
+            "id": int(row[0]), "user_id": int(row[1]), "chat_id": int(row[2]),
+            "message_id": row[3], "text": str(row[4]), "due_at": float(row[5]),
+        }
+        for row in rows
+    ]
+
+
+def get_reminder(db_path: Path, reminder_id: int, user_id: int) -> dict[str, Any] | None:
+    for row in list_reminders(db_path, user_id):
+        if row["id"] == int(reminder_id):
+            return row
+    return None
+
+
+def count_reminders(db_path: Path, user_id: int) -> int:
+    return len(list_reminders(db_path, user_id))
+
+
+def save_reminder(
+    db_path: Path, user_id: int, chat_id: int, message_id: int | None, text: str, due_at: float,
+) -> int:
+    conn = _connect(db_path)
+    try:
+        with conn:
+            _setup(conn)
+            cur = conn.execute(
+                "INSERT INTO reminders (user_id, chat_id, message_id, text, due_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (int(user_id), int(chat_id), message_id, text, float(due_at), time.time()),
+            )
+            return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def delete_reminder(db_path: Path, reminder_id: int, user_id: int | None = None) -> bool:
+    try:
+        conn = _connect(db_path)
+        try:
+            with conn:
+                _setup(conn)
+                if user_id is None:
+                    cur = conn.execute("DELETE FROM reminders WHERE id = ?", (int(reminder_id),))
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM reminders WHERE id = ? AND user_id = ?",
+                        (int(reminder_id), int(user_id)),
+                    )
+                return cur.rowcount > 0
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return False
+
+
+def update_reminder_due(db_path: Path, reminder_id: int, user_id: int, due_at: float) -> bool:
+    conn = _connect(db_path)
+    try:
+        with conn:
+            _setup(conn)
+            cur = conn.execute(
+                "UPDATE reminders SET due_at = ? WHERE id = ? AND user_id = ?",
+                (float(due_at), int(reminder_id), int(user_id)),
+            )
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def _schedule_reminder_task(ctx: Any, reminder: dict[str, Any]) -> None:
+    reminder_id = int(reminder["id"])
+
+    async def _deliver() -> None:
+        delay = max(0.0, float(reminder["due_at"]) - time.time())
+        if delay > 0:
+            await asyncio.sleep(delay)
+        delete_reminder(ctx.config.db_path, reminder_id, ctx.owner_id)
+        message_id = reminder.get("message_id")
+        await _send_reminder(
+            ctx, int(reminder["chat_id"]), message_id if isinstance(message_id, int) else None,
+            str(reminder["text"]), ctx.owner_id,
+        )
+
+    task = asyncio.create_task(_deliver())
+    ctx.reminders[reminder_id] = task
+
+
+async def resume_reminders(ctx: Any) -> int:
+    """Schedule saved reminders again after a restart."""
+    rows = list_reminders(ctx.config.db_path, ctx.owner_id)
+    for row in rows:
+        ctx.reminder_counter = max(ctx.reminder_counter, int(row["id"]))
+        _schedule_reminder_task(ctx, row)
+    return len(rows)
+
+
 async def handle_remind(event: Any, args: str, ctx: Any) -> None:
     from .handlers import safe_edit
 
     prefix = ctx.config.cmd_prefix
     usage = (
-        f"Use `{prefix}remind <time> <text>` or reply to a message with `{prefix}remind <time>`. "
-        "Maximum 30 days."
+        f"Use `{prefix}remind <time> <text>`, `{prefix}remind list`, `{prefix}remind del <id>`, "
+        f"or `{prefix}remind snooze <id> <time>`. Maximum 30 days."
     )
     raw = args.strip()
     if not raw:
         await safe_edit(event, usage)
         return
+    for reminder_id in [rid for rid, task in ctx.reminders.items() if task.done()]:
+        ctx.reminders.pop(reminder_id, None)
     first, _, rest = raw.partition(" ")
+    action = first.lower()
+    db_path = ctx.config.db_path
+    if action in {"list", "status"}:
+        rows = list_reminders(db_path, ctx.owner_id)
+        if not rows:
+            await safe_edit(event, "No active reminders.")
+            return
+        now = time.time()
+        lines = [f"**Active reminders ({len(rows)})**"]
+        for row in rows[:MAX_REMINDERS]:
+            due = time.strftime("%d-%m-%Y %H:%M", time.localtime(row["due_at"]))
+            remaining = format_duration(max(0.0, row["due_at"] - now))
+            clipped = " ".join(row["text"].split())
+            if len(clipped) > 100:
+                clipped = clipped[:99] + "…"
+            lines.append(f"• `{row['id']}` — in `{remaining}` ({due}) — {clipped}")
+        await safe_edit(event, "\n".join(lines))
+        return
+    if action in {"del", "delete", "cancel"}:
+        if not rest.strip().isdigit():
+            await safe_edit(event, usage)
+            return
+        reminder_id = int(rest.strip())
+        removed = delete_reminder(db_path, reminder_id, ctx.owner_id)
+        task = ctx.reminders.pop(reminder_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+        await safe_edit(
+            event,
+            f"Reminder `{reminder_id}` deleted." if removed or task is not None
+            else f"Reminder `{reminder_id}` was not found.",
+        )
+        return
+    if action == "snooze":
+        parts = rest.split()
+        if len(parts) != 2 or not parts[0].isdigit():
+            await safe_edit(event, usage)
+            return
+        reminder_id = int(parts[0])
+        try:
+            seconds = parse_duration(parts[1])
+        except ValueError:
+            await safe_edit(event, usage)
+            return
+        if seconds > MAX_REMINDER_SECONDS:
+            await safe_edit(event, "Reminders are limited to 30 days.")
+            return
+        row = get_reminder(db_path, reminder_id, ctx.owner_id)
+        if row is None:
+            await safe_edit(event, f"Reminder `{reminder_id}` was not found.")
+            return
+        due_at = time.time() + seconds
+        update_reminder_due(db_path, reminder_id, ctx.owner_id, due_at)
+        task = ctx.reminders.pop(reminder_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+        row["due_at"] = due_at
+        _schedule_reminder_task(ctx, row)
+        await safe_edit(event, f"Reminder `{reminder_id}` snoozed for `{format_duration(seconds)}`.")
+        return
     try:
         seconds = parse_duration(first)
     except ValueError:
@@ -832,26 +1021,25 @@ async def handle_remind(event: Any, args: str, ctx: Any) -> None:
     if chat_id is None or not callable(getattr(client, "send_message", None)):
         await safe_edit(event, "Telegram is unavailable.")
         return
-    for reminder_id in [rid for rid, task in ctx.reminders.items() if task.done()]:
-        ctx.reminders.pop(reminder_id, None)
-    if len(ctx.reminders) >= MAX_REMINDERS:
+    if count_reminders(db_path, ctx.owner_id) >= MAX_REMINDERS:
         await safe_edit(event, f"Only {MAX_REMINDERS} active reminders are allowed at once.")
         return
     message_id = getattr(event, "id", None)
-    ctx.reminder_counter += 1
-    reminder_id = ctx.reminder_counter
-
-    async def _deliver() -> None:
-        await asyncio.sleep(seconds)
-        await _send_reminder(
-            ctx, chat_id, message_id if isinstance(message_id, int) else None,
-            text, ctx.owner_id,
+    due_at = time.time() + seconds
+    try:
+        reminder_id = save_reminder(
+            db_path, ctx.owner_id, chat_id, message_id if isinstance(message_id, int) else None,
+            text, due_at,
         )
-
-    task = asyncio.create_task(_deliver())
-    ctx.reminders[reminder_id] = task
-    task.add_done_callback(lambda _done, rid=reminder_id: ctx.reminders.pop(rid, None))
-    await safe_edit(event, f"Reminder set for `{format_duration(seconds)}`.")
+    except (OSError, sqlite3.Error):
+        await safe_edit(event, "Could not save the reminder. Check DATA_DIR permissions.")
+        return
+    ctx.reminder_counter = max(ctx.reminder_counter, reminder_id)
+    reminder = {
+        "id": reminder_id, "chat_id": chat_id, "message_id": message_id, "text": text, "due_at": due_at,
+    }
+    _schedule_reminder_task(ctx, reminder)
+    await safe_edit(event, f"Reminder set for `{format_duration(seconds)}` (ID `{reminder_id}`).")
     await _log(ctx, event, "Pengingat diatur", f"Dalam: `{format_duration(seconds)}` · Teks: {code_value(text, 150)}")
 
 
@@ -948,6 +1136,322 @@ def schedule_autodelete(event: Any, ctx: Any) -> None:
     task.add_done_callback(ctx.autodelete_tasks.discard)
 
 
+# --- Recurring messages ------------------------------------------------------
+
+def list_recurring(db_path: Path, user_id: int) -> list[dict[str, Any]]:
+    try:
+        conn = _connect(db_path)
+        try:
+            with conn:
+                _setup(conn)
+                rows = conn.execute(
+                    "SELECT id, chat_id, text, interval_seconds, next_at FROM recurring_messages "
+                    "WHERE user_id = ? ORDER BY id ASC", (int(user_id),),
+                ).fetchall()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return []
+    return [
+        {
+            "id": int(row[0]), "chat_id": int(row[1]), "text": str(row[2]),
+            "interval_seconds": int(row[3]), "next_at": float(row[4]),
+        }
+        for row in rows
+    ]
+
+
+def add_recurring(db_path: Path, user_id: int, chat_id: int, text: str, interval: int, next_at: float) -> int:
+    conn = _connect(db_path)
+    try:
+        with conn:
+            _setup(conn)
+            cur = conn.execute(
+                "INSERT INTO recurring_messages (user_id, chat_id, text, interval_seconds, next_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (int(user_id), int(chat_id), text, int(interval), float(next_at), time.time()),
+            )
+            return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def delete_recurring(db_path: Path, reminder_id: int, user_id: int) -> bool:
+    conn = _connect(db_path)
+    try:
+        with conn:
+            _setup(conn)
+            cur = conn.execute(
+                "DELETE FROM recurring_messages WHERE id = ? AND user_id = ?",
+                (int(reminder_id), int(user_id)),
+            )
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def take_due_recurring(db_path: Path, user_id: int, now: float) -> list[dict[str, Any]]:
+    rows = [row for row in list_recurring(db_path, user_id) if row["next_at"] <= now]
+    if not rows:
+        return []
+    conn = _connect(db_path)
+    try:
+        with conn:
+            _setup(conn)
+            for row in rows:
+                conn.execute(
+                    "UPDATE recurring_messages SET next_at = ? WHERE id = ?",
+                    (float(now) + row["interval_seconds"], row["id"]),
+                )
+    finally:
+        conn.close()
+    return rows
+
+
+async def deliver_due_recurring(ctx: Any, *, now: float | None = None) -> int:
+    """Send recurring messages whose next time has arrived."""
+    current = time.time() if now is None else now
+    rows = take_due_recurring(ctx.config.db_path, ctx.owner_id, current)
+    client = getattr(ctx, "client", None)
+    send = getattr(client, "send_message", None)
+    if not callable(send):
+        return 0
+    sent = 0
+    for row in rows:
+        try:
+            await asyncio.wait_for(send(row["chat_id"], row["text"]), timeout=15)
+            sent += 1
+        except Exception as exc:
+            logger.warning("Could not send a recurring message (%s).", type(exc).__name__)
+    return sent
+
+
+async def handle_every(event: Any, args: str, ctx: Any) -> None:
+    from .handlers import safe_edit
+
+    prefix = ctx.config.cmd_prefix
+    usage = (
+        f"Use `{prefix}every <time> <text>`, `{prefix}every list`, or `{prefix}every del <id>`. "
+        "Interval: 1 minute to 30 days."
+    )
+    raw = args.strip()
+    db_path = ctx.config.db_path
+    if not raw:
+        await safe_edit(event, usage)
+        return
+    first, _, rest = raw.partition(" ")
+    action = first.lower()
+    if action == "list":
+        rows = list_recurring(db_path, ctx.owner_id)
+        if not rows:
+            await safe_edit(event, "No recurring messages.")
+            return
+        lines = [f"**Recurring messages ({len(rows)})**"]
+        for row in rows[:MAX_RECURRING_MESSAGES]:
+            next_time = time.strftime("%d-%m-%Y %H:%M", time.localtime(row["next_at"]))
+            clipped = " ".join(row["text"].split())
+            if len(clipped) > 80:
+                clipped = clipped[:79] + "…"
+            lines.append(
+                f"• `{row['id']}` — every `{format_duration(row['interval_seconds'])}` "
+                f"(next `{next_time}`) — {clipped}"
+            )
+        await safe_edit(event, "\n".join(lines))
+        return
+    if action in {"del", "delete", "off", "stop"}:
+        if not rest.strip().isdigit():
+            await safe_edit(event, usage)
+            return
+        reminder_id = int(rest.strip())
+        removed = delete_recurring(db_path, reminder_id, ctx.owner_id)
+        await safe_edit(
+            event,
+            f"Recurring message `{reminder_id}` deleted." if removed
+            else f"Recurring message `{reminder_id}` was not found.",
+        )
+        return
+    try:
+        seconds = parse_duration(first)
+    except ValueError:
+        await safe_edit(event, usage)
+        return
+    if not MIN_RECURRING_SECONDS <= seconds <= MAX_RECURRING_SECONDS:
+        await safe_edit(event, "Use an interval from 1 minute to 30 days.")
+        return
+    text = rest.strip()
+    if not text:
+        getter = getattr(event, "get_reply_message", None)
+        reply = None
+        if callable(getter):
+            try:
+                reply = await getter()
+            except Exception:
+                reply = None
+        if reply is not None:
+            text = _reply_text(reply)
+        if not text:
+            await safe_edit(event, usage)
+            return
+    chat_id = _chat_id(event)
+    if chat_id is None:
+        await safe_edit(event, "Could not read this chat's ID.")
+        return
+    if len(list_recurring(db_path, ctx.owner_id)) >= MAX_RECURRING_MESSAGES:
+        await safe_edit(event, f"Only {MAX_RECURRING_MESSAGES} recurring messages are allowed.")
+        return
+    try:
+        reminder_id = add_recurring(
+            db_path, ctx.owner_id, chat_id, text, seconds, time.time() + seconds,
+        )
+    except (OSError, sqlite3.Error):
+        await safe_edit(event, "Could not save the recurring message. Check DATA_DIR permissions.")
+        return
+    await safe_edit(event, f"Recurring message set every `{format_duration(seconds)}` (ID `{reminder_id}`).")
+    await _log(ctx, event, "Pesan berulang diatur", f"Interval: `{format_duration(seconds)}` · Teks: {code_value(text, 100)}")
+
+
+# --- To-do list --------------------------------------------------------------
+
+def list_todos(db_path: Path, user_id: int, *, include_done: bool = False) -> list[dict[str, Any]]:
+    try:
+        conn = _connect(db_path)
+        try:
+            with conn:
+                _setup(conn)
+                query = "SELECT id, chat_id, text, done, created_at FROM todos WHERE user_id = ?"
+                params: list[Any] = [int(user_id)]
+                if not include_done:
+                    query += " AND done = 0"
+                query += " ORDER BY done ASC, id ASC"
+                rows = conn.execute(query, params).fetchall()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return []
+    return [
+        {"id": int(row[0]), "chat_id": int(row[1]), "text": str(row[2]), "done": bool(row[3])}
+        for row in rows
+    ]
+
+
+def add_todo(db_path: Path, user_id: int, chat_id: int, text: str) -> int:
+    conn = _connect(db_path)
+    try:
+        with conn:
+            _setup(conn)
+            cur = conn.execute(
+                "INSERT INTO todos (user_id, chat_id, text, done, created_at) VALUES (?, ?, ?, 0, ?)",
+                (int(user_id), int(chat_id), text[:MAX_TODO_CHARS], time.time()),
+            )
+            return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def set_todo_done(db_path: Path, todo_id: int, user_id: int, done: bool) -> bool:
+    conn = _connect(db_path)
+    try:
+        with conn:
+            _setup(conn)
+            cur = conn.execute(
+                "UPDATE todos SET done = ? WHERE id = ? AND user_id = ?",
+                (1 if done else 0, int(todo_id), int(user_id)),
+            )
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def delete_todo(db_path: Path, todo_id: int, user_id: int) -> bool:
+    conn = _connect(db_path)
+    try:
+        with conn:
+            _setup(conn)
+            cur = conn.execute(
+                "DELETE FROM todos WHERE id = ? AND user_id = ?", (int(todo_id), int(user_id)),
+            )
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+async def handle_todo(event: Any, args: str, ctx: Any) -> None:
+    from .handlers import safe_edit
+
+    prefix = ctx.config.cmd_prefix
+    usage = f"Use `{prefix}todo add <text>`, `{prefix}todo list [all]`, `{prefix}todo done <id>`, or `{prefix}todo del <id>`."
+    raw = args.strip()
+    db_path = ctx.config.db_path
+    first, _, rest = raw.partition(" ")
+    action = first.lower()
+    if not raw or action == "list":
+        include_done = rest.strip().lower() == "all"
+        rows = list_todos(db_path, ctx.owner_id, include_done=include_done)
+        if not rows:
+            await safe_edit(event, "The to-do list is empty." if include_done else "No pending to-dos.")
+            return
+        lines = [f"**To-do list ({len(rows)})**"]
+        for row in rows[:MAX_TODOS_LISTED]:
+            mark = "x" if row["done"] else " "
+            text = row["text"]
+            if len(text) > 160:
+                text = text[:159] + "…"
+            lines.append(f"• `{row['id']}` [{mark}] {text}")
+        if len(rows) > MAX_TODOS_LISTED:
+            lines.append(f"…and {len(rows) - MAX_TODOS_LISTED} more.")
+        await safe_edit(event, "\n".join(lines))
+        return
+    if action == "add":
+        text = rest.strip()
+        if not text:
+            getter = getattr(event, "get_reply_message", None)
+            reply = None
+            if callable(getter):
+                try:
+                    reply = await getter()
+                except Exception:
+                    reply = None
+            if reply is not None:
+                text = _reply_text(reply)
+        if not text:
+            await safe_edit(event, usage)
+            return
+        if len(text) > MAX_TODO_CHARS:
+            await safe_edit(event, f"Keep a to-do under {MAX_TODO_CHARS} characters.")
+            return
+        chat_id = _chat_id(event)
+        if chat_id is None:
+            await safe_edit(event, "Could not read this chat's ID.")
+            return
+        if len(list_todos(db_path, ctx.owner_id)) >= MAX_TODOS:
+            await safe_edit(event, f"Only {MAX_TODOS} pending to-dos are allowed. Finish or delete some first.")
+            return
+        try:
+            todo_id = add_todo(db_path, ctx.owner_id, chat_id, text)
+        except (OSError, sqlite3.Error):
+            await safe_edit(event, "Could not save the to-do. Check DATA_DIR permissions.")
+            return
+        await safe_edit(event, f"To-do added (ID `{todo_id}`).")
+        return
+    if action in {"done", "undo", "del", "delete"}:
+        if not rest.strip().isdigit():
+            await safe_edit(event, usage)
+            return
+        todo_id = int(rest.strip())
+        if action == "del" or action == "delete":
+            removed = delete_todo(db_path, todo_id, ctx.owner_id)
+            await safe_edit(event, f"To-do `{todo_id}` deleted." if removed else f"To-do `{todo_id}` was not found.")
+            return
+        done = action == "done"
+        updated = set_todo_done(db_path, todo_id, ctx.owner_id, done)
+        if not updated:
+            await safe_edit(event, f"To-do `{todo_id}` was not found.")
+            return
+        await safe_edit(event, f"To-do `{todo_id}` marked as `{'done' if done else 'pending'}`.")
+        return
+    await safe_edit(event, usage)
+
+
 # --- Message hook and command router -----------------------------------------
 
 async def handle_extra_message(event: Any, ctx: Any) -> bool:
@@ -993,5 +1497,9 @@ async def handle_extra_command(event: Any, cmd: str, args: str, ctx: Any) -> Non
         await _handle_notes_command(event, cmd, args, ctx)
     elif cmd == "remind":
         await handle_remind(event, args, ctx)
+    elif cmd == "every":
+        await handle_every(event, args, ctx)
+    elif cmd == "todo":
+        await handle_todo(event, args, ctx)
     elif cmd == "autodelete":
         await _handle_autodelete(event, args, ctx)

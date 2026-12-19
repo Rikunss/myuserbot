@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from .handlers import AppContext
 
 logger = logging.getLogger("userbot.inline_bot")
-INLINE_QUERY_PATTERN = r"^(?:magnet:([0-9a-f]+)|menu:[0-9a-f]{16}|info[ \t]+\S+[ \t]*|file[ \t]+.+|yt[ \t]+.+)$"
+INLINE_QUERY_PATTERN = r"^(?:magnet:([0-9a-f]+)|menu:[0-9a-f]{16}|info[ \t]+\S+[ \t]*|file[ \t]+.+|yt[ \t]+.+|cari[ \t]+.+)$"
 
 
 async def send_inline_menu(
@@ -82,15 +82,23 @@ async def start_inline_bot(ctx: AppContext) -> None:
                 await handle_file_query(event, ctx, query.split(maxsplit=1)[1].strip())
             elif query.startswith("yt"):
                 await handle_yt_query(event, ctx, query.split(maxsplit=1)[1].strip())
+            elif query.startswith("cari"):
+                from .search import handle_find_query
+
+                await handle_find_query(event, ctx, query.split(maxsplit=1)[1].strip())
             else:
                 await handle_magnet_query(event, ctx)
         except Exception as exc:
             logger.warning("Could not prepare an inline menu (%s).", type(exc).__name__)
 
-    @bot.on(events.CallbackQuery(pattern=rb"^(?:help|magnet|menu|pmpermit):"))
+    @bot.on(events.CallbackQuery(pattern=rb"^(?:captcha|help|magnet|menu|pmpermit):"))
     async def on_button(event: Any) -> None:
         try:
-            if event.data.startswith(b"pmpermit:"):
+            if event.data.startswith(b"captcha:"):
+                from .captcha import handle_captcha_button
+
+                await handle_captcha_button(event, ctx)
+            elif event.data.startswith(b"pmpermit:"):
                 from .pm_permit import handle_pm_button
 
                 await handle_pm_button(event, ctx)

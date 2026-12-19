@@ -70,6 +70,14 @@ def build_ffmpeg_args(
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-c:a", "aac", "-b:a", "128k", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         ])
+    elif mode == "fit":
+        kbps = max(50, int(opts.get("video_kbps", 500)))
+        command.extend([
+            "-map", "0:v:0", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{kbps}k",
+            "-maxrate", f"{kbps}k", "-bufsize", f"{max(kbps * 2, 200)}k",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        ])
     else:
         raise ValueError("Unsupported media tool mode.")
     if mode != "screenshot":
@@ -145,6 +153,37 @@ async def run_ffmpeg(
         raise RuntimeError(f"FFmpeg failed ({error[-300:] or 'unknown error'}).")
     if not target.is_file():
         raise RuntimeError("FFmpeg finished without an output file.")
+    return target
+
+
+async def compress_to_fit(
+    source: Path,
+    target: Path,
+    limit_bytes: int,
+    *,
+    duration: float = 0.0,
+    on_progress: Callable[[float], Awaitable[None]] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> Path:
+    """Compress a video so its size fits under limit_bytes, using a target bitrate."""
+    if limit_bytes <= 0:
+        raise ValueError("The upload limit must be greater than zero.")
+    if duration <= 0 and is_video_file(source):
+        meta = await probe_video(source)
+        if meta is not None:
+            duration = float(meta.duration)
+    if duration <= 0:
+        raise RuntimeError("Could not read the video duration for compression.")
+    total_kbps = (limit_bytes * 8 * 0.92) / duration / 1000.0
+    video_kbps = max(50, int(total_kbps - 128))
+    await run_ffmpeg(
+        source, target, mode="fit", duration=duration,
+        options={"video_kbps": video_kbps},
+        on_progress=on_progress, cancel_event=cancel_event,
+    )
+    if target.stat().st_size > limit_bytes:
+        target.unlink(missing_ok=True)
+        raise RuntimeError("The compressed video is still larger than the upload limit.")
     return target
 
 

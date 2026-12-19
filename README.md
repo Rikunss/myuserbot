@@ -72,6 +72,11 @@ Run the start command from the project folder and sign in when prompted. Send `.
 | `.save <name> <text>`, `.get <name>`, `.notes`, `.clear <name>` | Per-chat `#name` notes. |
 | `.id`, `.whois`, `.adminlist`, `.promote`, `.demote`, `.pin`, `.unpin`, `.lock`, `.unlock` | Group info and admin actions for the owner. |
 | `.trim <file> <start> <end>`, `.screenshot <file> [seconds]`, `.resize <file> <width>x<height>`, `.toaudio <file>`, `.tovideo <file>` | More ffmpeg tools for files in `DOWNLOAD_DIR`. |
+| `.ytplay <url> [start-end] [resolution]` | Queue up to 10 videos from a YouTube playlist. |
+| `.autoforward`, `.antidelete`, `.autodl` | Mirror new posts, save deleted messages, and auto-queue links from watched chats. |
+| `.find <keyword>`, `.export <chat> [limit] [--media]` | Search messages across chats and export a chat to a zip in Saved Messages. |
+| `.captcha on\|off\|status`, `.rss add\|list\|del` | Verify new group members and watch RSS/YouTube feeds. |
+| `.autobackup`, `.autocompress`, `.speedlimit`, `.nightonly`, `.storage`, `.clean`, `.health` | Scheduled backups, upload compression, speed limits, night mode, cleanup, and health checks. |
 | `.sys`, `.ping`, `.speedtest`, `.logs`, `.restart` | Check or manage the userbot. |
 | `.profile` | Show the signed-in account's profile or the profile of a replied-to sender. |
 
@@ -136,9 +141,12 @@ All of these commands are owner-only.
 - `.pin` and `.unpin` reply to the target message. `.lock` stops members from sending messages; `.unlock` allows them again.
 - Admin actions need the userbot to be an admin. Failures return a clear error and go to the `.setlog` chat.
 
-### Reminders
+### Reminders, recurring messages, and to-do
 
-Send `.remind <time> <text>`, or reply to a message with `.remind <time>`, to get a reminder in the same chat that mentions the owner and replies to the command message. Time formats match `.schedule` (`30s`, `5m`, `2h`, `1d`, `1h30m`). Reminders last up to 30 days, with at most 50 active at once. Reminders are kept in memory, so a restart cancels them.
+Send `.remind <time> <text>`, or reply to a message with `.remind <time>`, to get a reminder in the same chat that mentions the owner and replies to the command message. Time formats match `.schedule` (`30s`, `5m`, `2h`, `1d`, `1h30m`). Reminders last up to 30 days, with at most 50 active at once, and are saved in `state.db`, so they survive a restart. Manage them with `.remind list`, `.remind snooze <id> <time>`, and `.remind del <id>`.
+
+- `.every <time> <text>` (or reply with `.every <time>`) sends the same message again on an interval from 1 minute to 30 days. `.every list` shows them and `.every del <id>` stops one. Up to 20 at once, saved in `state.db`.
+- `.todo add <text>`, `.todo list [all]`, `.todo done <id>`, and `.todo del <id>` keep a simple to-do list for the owner. Up to 100 pending items.
 
 ### Auto-delete
 
@@ -153,6 +161,46 @@ These commands work on files in `DOWNLOAD_DIR`, run through the task queue, and 
 - `.resize <file> <width>x<height>` scales a video or image (16-4096 pixels) to `<name>.resized.mp4` or `<name>.resized.jpg`/`.png` etc.
 - `.toaudio <file>` converts a video or audio file to MP3.
 - `.tovideo <file>` converts a video or GIF to MP4 (`.converted.mp4` when the input is already `.mp4`).
+
+### Automation: auto-forward, anti-delete, auto-download
+
+- `.autoforward <source> <target> [copy|forward|upload] [all|media|text] [--keyword word]` copies or forwards every new post from one chat to another. `upload` downloads the media and uploads it again. Use numeric chat IDs, `here`, `me`, or `@username`. `.autoforward list` shows rules; `.autoforward off <source>` removes them. Up to 20 rules.
+- `.antidelete on|off|status` in a chat keeps the last 100 messages of up to 30 chats in RAM. When another user deletes a message, the cached text and sender go to the `.setlog` chat or Saved Messages. Small media is downloaded when possible and sent again; large or expired media falls back to a text report. The cache is cleared on restart.
+- `.autodl <chat> [resolution]` queues every YouTube, yt-dlp site, magnet, and direct link posted in that chat. Links are deduplicated for 10 minutes and at most 3 links are taken per message. Progress goes to Saved Messages. `.autodl list` and `.autodl off [chat]` manage watchers.
+
+### New member captcha
+
+`.captcha on [seconds]` (30-600 seconds, default 60), `.captcha off`, and `.captcha status` work in groups. A new member is muted and gets a **Verify** button through the companion bot. They stay in the group after tapping it; the new member or an admin can verify. If the time runs out, the bot removes them. Without the companion bot, the member is not muted. `.captcha off` unmutes pending members.
+
+### Search and export
+
+- `.find <keyword> [--chat <id|@name|here>] [--limit N]` searches messages across the 15 most recent chats, or one chosen chat, and shows snippets with message links. The inline query `@your_bot cari <keyword>` returns similar snippets for the owner.
+- `.export <chat|here> [limit] [--media]` saves up to 1000 messages as `messages.json` and `messages.html` inside a zip in `DOWNLOAD_DIR`, then sends the zip to Saved Messages. `--media` also saves up to 100 media files (100 MB total).
+
+### Auto-backup, cleanup, and storage guard
+
+- Set `BACKUP_PASSPHRASE` in `.env` (at least 4 characters). `.autobackup <interval> [keep N]` sends an encrypted backup to Saved Messages on a schedule (1 minute to 30 days) and deletes older backups beyond `N` (1-20, default 3). `.autobackup status` and `.autobackup off` manage it.
+- `.storage` shows download folder size, free space, temp folder size, database and log size, and the queue state.
+- `.clean [--days N] [--dry-run]` removes items in `DATA_DIR/tmp` older than N days (default 1). Active task folders and files in `DOWNLOAD_DIR` are never touched.
+- When free space is below `MIN_FREE_GB`, the storage guard pauses the queue and sends one notice. It resumes the queue after space recovers.
+
+### Speed limit and night mode
+
+- `.speedlimit <rate>` (for example `500K` or `2M`) limits aria2 mirrors and yt-dlp downloads. `.speedlimit off` removes the limit; `.speedlimit status` shows it.
+- `.nightonly on|off|status` and `.nightonly <start>-<end>` (default `23:00-06:00`) keep the queue running only inside the window. The queue pauses outside it and resumes when the window opens. The setting is saved in `state.db`.
+
+### RSS and YouTube watcher
+
+`.rss add <url> [chat] [--download]` checks the feed first, saves up to 10 feeds, and remembers existing entries so old posts are not sent. New entries go to the target chat every 15 minutes. With `--download`, new YouTube video links are queued as downloads. `.rss list` and `.rss del <id>` manage feeds. Feeds must be valid RSS or Atom XML up to 512 KiB.
+
+### Playlist download and upload compression
+
+- `.ytplay <url> [start-end] [resolution]` queues 1-10 videos from a YouTube playlist, for example `.ytplay <url> 2-6 480`. Each video gets its own task and progress message.
+- `.autocompress on|off|status` compresses a video with ffmpeg when it is larger than `UPLOAD_LIMIT_MB`, so it fits in one upload without splitting. If compression fails, the normal split path is used. The temporary compressed copy is removed after upload.
+
+### Health watchdog
+
+`.health` shows RAM, disk free space, battery, and queue state. While running, the bot sends one alert per issue (low RAM, low disk, or battery at 15% or lower and not charging) and repeats at most once per hour.
 
 ### Activity log
 
@@ -195,7 +243,7 @@ Interactive controls in the companion bot:
 - **Tasks** shows live progress while a task runs. Open a task for its progress card, **Cancel**, **Get link**, **Upload again**, or **Show error**.
 - In **History**, failed tasks have **Retry** and **Error**. Completed tasks with a saved file have **Upload** and **Link**.
 - Granted users get buttons for their own downloads and magnet file selection.
-- Inline search: type `@your_bot file <keyword>` to find files in `DOWNLOAD_DIR`, or `@your_bot yt <keyword>` to search YouTube.
+- Inline search: type `@your_bot file <keyword>` to find files in `DOWNLOAD_DIR`, or `@your_bot yt <keyword>` to search YouTube. Type `@your_bot cari <keyword>` to search messages across chats.
 - The bot reacts with 👀 when a task enters the queue, ✅ when it finishes, and ❌ when it fails.
 
 ### Custom dashboard photo or GIF
@@ -261,7 +309,7 @@ Reopen Termux and run `sv up userbot`. Use `sv status userbot` to check the serv
 
 ### Backups
 
-Send `.backup <passphrase>` in Saved Messages on the userbot account. The bot sends an encrypted zip file with `state.db` and YouTube cookies to Saved Messages. Backups need `openssl` on `PATH`.
+Send `.backup <passphrase>` in Saved Messages on the userbot account. The bot sends an encrypted zip file with `state.db` and YouTube cookies to Saved Messages. For scheduled backups, set `BACKUP_PASSPHRASE` in `.env` and use `.autobackup <interval> [keep N]`. Backups need `openssl` on `PATH`.
 
 To restore, reply to the backup file in Saved Messages with `.restore <passphrase>`. The files are decoded and applied on the next restart. Send `.restart` to apply them.
 

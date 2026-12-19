@@ -19,6 +19,7 @@ logger = logging.getLogger("userbot.ytdl")
 
 DEFAULT_MAX_RESOLUTION = 720
 ALLOWED_RESOLUTIONS = {144, 240, 360, 480, 720, 1080, 1440, 2160}
+MAX_PLAYLIST_ITEMS = 10
 COOKIE_ERROR_HINT = "Check the Netscape format, cookie expiration, and whether the account can access the video."
 
 
@@ -311,6 +312,83 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
         await proc.wait()
 
 
+async def list_playlist_items(
+    url: str,
+    *,
+    start: int = 1,
+    end: int | None = None,
+    limit: int = MAX_PLAYLIST_ITEMS,
+    cookies_file: Path | None = None,
+    timeout: float = 30.0,
+) -> list[dict]:
+    """List videos in a YouTube playlist for a bounded item range."""
+    if not is_youtube_url(url):
+        raise YtdlError("Playlist downloads support YouTube playlist links only.")
+    start = int(start)
+    max_items = max(1, min(MAX_PLAYLIST_ITEMS, int(limit)))
+    if start < 1:
+        raise YtdlError("The playlist start number must be 1 or more.")
+    if end is None:
+        end = start + max_items - 1
+    else:
+        end = int(end)
+        if end < start:
+            raise YtdlError("The playlist end number must be at least the start number.")
+    if end - start + 1 > max_items:
+        raise YtdlError(f"Playlist downloads are limited to {max_items} items at a time.")
+    with _youtube_cookie_args(url, cookies_file) as cookie_args:
+        cmd = [
+            *build_ytdlp_base_cmd(), *cookie_args,
+            "--flat-playlist", "--dump-single-json", "--simulate", "--no-warnings",
+            "--playlist-start", str(start), "--playlist-end", str(end), "--", url,
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        output = asyncio.create_task(proc.communicate())
+        try:
+            stdout, stderr = await asyncio.wait_for(asyncio.shield(output), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise YtdlError("Timed out while reading the playlist.") from exc
+        finally:
+            await _terminate_process(proc)
+            await asyncio.gather(output, return_exceptions=True)
+        if proc.returncode != 0:
+            err = stderr.decode("utf-8", errors="replace").strip()
+            raise YtdlError(f"Could not read the playlist ({err[-200:] or 'invalid URL'}).")
+    try:
+        data = json.loads(stdout.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise YtdlError("yt-dlp returned invalid playlist data.") from exc
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise YtdlError("This URL does not contain playlist items.")
+    results: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("title") or "Untitled").strip() or "Untitled"
+        webpage = entry.get("webpage_url") or entry.get("url")
+        video_id = entry.get("id")
+        if isinstance(webpage, str) and webpage.startswith(("http://", "https://")):
+            item_url = webpage
+        elif isinstance(video_id, str) and video_id:
+            item_url = f"https://www.youtube.com/watch?v={video_id}"
+        else:
+            continue
+        duration = entry.get("duration")
+        results.append({
+            "title": title[:200],
+            "url": item_url,
+            "duration": duration if isinstance(duration, (int, float)) else None,
+        })
+        if len(results) >= max_items:
+            break
+    if not results:
+        raise YtdlError("No downloadable videos were found in that playlist range.")
+    return results
+
+
 async def download_media(
     url: str,
     *,
@@ -326,6 +404,7 @@ async def download_media(
     register_cancel_hook: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
     referer: str | None = None,
     headers: dict[str, str] | None = None,
+    rate_limit: str | None = None,
 ) -> Path:
     """Download video or audio with yt-dlp, with progress reporting and cancellation."""
     if is_explicit_playlist_url(url):
@@ -352,6 +431,8 @@ async def download_media(
         "--print",
         "after_move:YTOUTPUT|%(filepath)s",
     ]
+    if rate_limit:
+        options.extend(["--limit-rate", rate_limit])
 
     if audio_only:
         if convert_mp3:

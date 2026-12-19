@@ -57,6 +57,7 @@ from .storage import (
 from .uploader import upload_files
 from .ytdl import (
     DEFAULT_MAX_RESOLUTION,
+    MAX_PLAYLIST_ITEMS,
     YtdlError,
     available_video_heights,
     download_media,
@@ -64,6 +65,7 @@ from .ytdl import (
     is_explicit_playlist_url,
     is_youtube_url,
     is_ytdlp_url,
+    list_playlist_items,
     media_duration,
     parse_resolution,
 )
@@ -124,6 +126,14 @@ class AppContext:
     reminders: dict[int, asyncio.Task[Any]] = field(default_factory=dict)
     reminder_counter: int = 0
     autodelete_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    automation_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    antidelete_cache: dict[int, Any] = field(default_factory=dict)
+    autodl_seen: dict[str, float] = field(default_factory=dict)
+    background_tasks: list[asyncio.Task[Any]] = field(default_factory=list)
+    health_alerts: dict[str, float] = field(default_factory=dict)
+    night_paused: bool = False
+    storage_paused: bool = False
+    last_health_check: float = 0.0
     command_grants: CommandGrants = field(init=False)
 
     def __post_init__(self) -> None:
@@ -268,86 +278,57 @@ def help_sections(prefix: str) -> dict[str, tuple[str, str]]:
     return {
         "system": (
             "System",
-            f"`{p}menu` — Open the dashboard and help\n"
-            f"`{p}profile` — Profile of you or a replied user\n"
-            f"`{p}ping` — Check bot latency\n"
-            f"`{p}sys` — System, storage, CPU, RAM, battery info\n"
-            f"`{p}speedtest` — Test latency and download/upload speed\n"
-            f"`{p}logs [count]` — Latest log lines (default 20)\n"
-            f"`{p}setlog [off|status]` — Send activity logs to this chat\n"
-            f"`{p}pmpermit [on|off]` — Protect private messages\n"
-            f"`{p}approve|disapprove|block|unblock [id]` — Manage PM users\n"
-            f"`{p}listapproved` — List approved PM users\n"
-            f"`{p}update [status]` — Pull git updates and restart\n"
-            f"`{p}backup <passphrase>`, `{p}restore <passphrase>` — Backup or restore state\n"
-            f"`{p}restart` — Restart the userbot",
+            f"`{p}menu`, `{p}profile`, `{p}ping`, `{p}sys`, `{p}speedtest`, `{p}logs [count]`, `{p}setlog [off|status]`\n"
+            f"`{p}pmpermit [on|off]`, `{p}approve|disapprove|block|unblock [id]`, `{p}listapproved`\n"
+            f"`{p}update [status]`, `{p}restart`, `{p}backup <pass>`, `{p}restore <pass>`",
         ),
         "media": (
             "YouTube & Media",
-            f"`{p}yt <url> [resolution]` — Download a video (up to {DEFAULT_MAX_RESOLUTION}p)\n"
-            f"  Try `{p}yt https://youtu.be/xxxx 480`\n"
-            f"`{p}ytaudio <url> [mp3]` — Download audio\n"
-            f"`{p}info <url>` — Show thumbnail, title, duration, resolution\n"
-            f"`{p}cookie <NAME=value>` — Update YouTube cookies\n"
-            f"`{p}menuimage [clear]` — Set or clear the .menu photo/GIF\n"
-            f"`{p}compress <file> [crf 18-35]` — Compress video with ffmpeg\n"
-            f"`{p}convert <file> mp3` — Extract audio as MP3\n"
-            f"`{p}preview <file|folder>` — File preview or folder album\n"
-            f"`{p}thumb <file> [seconds]` — Save JPEG thumbnail or short clip\n"
-            f"`{p}trim <file> <start> <end>` — Cut a video or audio file\n"
-            f"`{p}screenshot <file> [sec]`, `{p}resize <file> <wxh>` — Frame or resize\n"
-            f"`{p}toaudio|tovideo <file>` — Convert to MP3 or MP4",
+            f"`{p}yt <url> [resolution]`, `{p}ytaudio <url> [mp3]`, `{p}info <url>`, `{p}ytplay <url> [start-end] [resolution]`\n"
+            f"`{p}cookie <NAME=value>`, `{p}menuimage [clear]`, `{p}preview <file|folder>`, `{p}peek` / `{p}peek <chat> [count]`, `{p}thumb <file> [seconds]`\n"
+            f"`{p}compress <file> [crf]`, `{p}convert <file> mp3`, `{p}trim <file> <start> <end>`, "
+            f"`{p}screenshot <file> [sec]`, `{p}resize <file> <wxh>`, `{p}toaudio|tovideo <file>`",
         ),
         "mirror": (
             "Mirror & Storage",
-            f"`{p}mirror <url|magnet>` — Download with aria2 or reply .torrent\n"
-            f"`{p}grab [all]` — Reply to pick a link, file, or queue all links\n"
-            f"`{p}dupes` — List duplicate files by content\n"
-            f"`{p}files <id> [folder <n>] [page]`, `{p}select <id> <1,3-5|all>` — Magnet files\n"
-            f"`{p}peek` / `{p}peek <chat> [count]` — Media details or recent chat media\n"
-            f"`{p}upload <filename|folder>` — Upload from DOWNLOAD_DIR\n"
-            f"`{p}ls [keyword] [--sort name|size|date] [--page N]` — Search downloads\n"
-            f"`{p}del <filename|all>` — Delete files from DOWNLOAD_DIR",
+            f"`{p}mirror <url|magnet>`, `{p}grab [all]`, `{p}batch` — Queue downloads from links, magnets, or replies\n"
+            f"`{p}ls [keyword]`, `{p}del <file|all>`, `{p}upload <filename|folder>`, `{p}dupes`, `{p}files <id>`, `{p}select <id> <files>`",
         ),
         "tasks": (
             "Tasks",
-            f"`{p}batch` — Queue up to {MAX_BATCH_URLS} URLs, one per line\n"
-            f"`{p}status` — List running and queued tasks\n"
-            f"`{p}cancel <id>` — Cancel a task and delete partial files\n"
-            f"`{p}history [count]` — Show recent tasks (default 10)\n"
-            f"`{p}retry <id>` — Rerun a failed or cancelled task",
+            f"`{p}status`, `{p}cancel <id>`, `{p}history [count]`, `{p}retry <id>`",
         ),
         "links": (
             "Direct Links",
-            f"`{p}link [url|filename] [--ttl 2h] [--share] [--once|--max N]` — Create a direct link\n"
-            f"`{p}links [page]` — List active links and remaining time\n"
-            f"`{p}unlink <id>` — Revoke a direct link",
+            f"`{p}link [url|filename] [--ttl 2h] [--share] [--once|--max N]`, `{p}links [page]`, `{p}unlink <id>`",
         ),
         "access": (
             "Command Access",
-            f"`{p}grant <user_id> <commands>` — Grant commands\n"
-            f"`{p}revoke <user_id> [commands]` — Remove commands or all access\n"
-            f"`{p}access [page]` — View users and revoke access\n"
-            f"Reply to a user to use `{p}grant` or `{p}revoke` without an ID.",
+            f"`{p}grant <user_id> <commands>`, `{p}revoke <user_id> [commands]`, `{p}access [page]`",
         ),
         "autoreply": (
             "Auto-reply & Moderation",
-            f"`{p}schedule <time> <text|reply>` — Send a message later\n"
-            f"`{p}addsnip <word> [file]`, `{p}remsnip`, `{p}listsnip` — `$word` snips\n"
-            f"`{p}addfilter <word> [file]`, `{p}remfilter`, `{p}listfilter` — Chat filters\n"
-            f"`{p}purge` — Reply to delete messages up to this command\n"
-            f"`{p}ban|unban|kick|mute|unmute [user_id]` — Manage group members\n"
-            f"`{p}warn|warns|resetwarns [user_id]` — 3 warnings auto-ban\n"
-            f"`{p}addblacklist|remblacklist|listblacklist <word>` — Delete banned words",
+            f"`{p}schedule <time> <text|reply>`, `{p}addsnip|remsnip|listsnip`, `{p}addfilter|remfilter|listfilter`\n"
+            f"`{p}purge`, `{p}ban|unban|kick|mute|unmute [user_id]`, `{p}warn|warns|resetwarns [user_id]`, "
+            f"`{p}addblacklist|remblacklist|listblacklist`",
         ),
         "extras": (
             "Group & Extras",
-            f"`{p}afk [reason|off]` — Auto-reply while away\n"
-            f"`{p}setwelcome|setgoodbye <text|off>`, `{p}welcome|goodbye on|off` — Greetings\n"
-            f"`{p}antilink|antiforward|antichannel on|off`, `{p}antiflood <n> [s]` — Anti-spam\n"
-            f"`{p}save|get|clear <name>`, `{p}notes` — Per-chat `#name` notes\n"
-            f"`{p}id`, `{p}whois`, `{p}adminlist`, `{p}promote|demote`, `{p}pin|unpin`, `{p}lock|unlock` — Group admin\n"
-            f"`{p}remind <time> <text>`, `{p}autodelete <seconds|off>` — Reminders and auto-delete",
+            f"`{p}afk [reason|off]`, `{p}setwelcome|setgoodbye <text|off>`, `{p}welcome|goodbye on|off`\n"
+            f"`{p}antilink|antiforward|antichannel on|off`, `{p}antiflood <n> [s]`, `{p}save|get|clear <name>`, `{p}notes`\n"
+            f"`{p}id`, `{p}whois`, `{p}adminlist`, `{p}promote|demote`, `{p}pin|unpin`, `{p}lock|unlock`\n"
+            f"`{p}remind <time> <text>|list|del <id>|snooze <id> <time>`, `{p}autodelete <seconds|off>`\n"
+            f"`{p}every <time> <text>|list|del <id>`, `{p}todo add <text>|list [all]|done <id>|del <id>`",
+        ),
+        "automation": (
+            "Automation & Ops",
+            f"`{p}autoforward <src> <dst> [copy|forward|upload] [all|media|text]`, `{p}autoforward list|off <src>`\n"
+            f"`{p}antidelete on|off|status`, `{p}autodl <chat> [resolution]`, `{p}autodl list|off <chat>`\n"
+            f"`{p}find <keyword> [--chat <id>] [--limit N]`, `{p}export <chat|here> [limit] [--media]`\n"
+            f"`{p}captcha on [seconds]|off|status`, `{p}rss add <url> [chat] [--download]|list|del <id>`\n"
+            f"`{p}autobackup <interval> [keep N]|off|status`, `{p}autocompress on|off|status`\n"
+            f"`{p}storage`, `{p}clean [--days N] [--dry-run]`, `{p}health`, `{p}speedlimit <rate|off>`, "
+            f"`{p}nightonly on|off|<start>-<end>|status`",
         ),
     }
 
@@ -486,48 +467,93 @@ async def _upload_with_split(
     assert ctx.queue is not None
     assert task.temp_dir is not None
 
+    upload_target = target_path
+    compressed_path: Path | None = None
+    if selected_files is None and target_path.is_file():
+        from .maintenance import is_autocompress_enabled
+        from .media import is_video_file
+
+        limit_bytes = ctx.config.upload_limit_mb * 1024 * 1024
+        if (
+            is_autocompress_enabled(ctx.config.db_path)
+            and target_path.stat().st_size > limit_bytes
+            and is_video_file(target_path)
+            and shutil.which("ffmpeg") is not None
+        ):
+            out_dir = task.temp_dir or ctx.config.temp_dir
+            out_dir.mkdir(parents=True, exist_ok=True)
+            compressed_target = out_dir / f"{target_path.stem}.fit.mp4"
+            try:
+                await reporter.update(
+                    ProgressSnapshot(
+                        stage="compressing to fit upload limit",
+                        filename=target_path.name,
+                        total=target_path.stat().st_size,
+                    ),
+                    force=True,
+                )
+                from .media_tools import compress_to_fit
+
+                compressed_path = await compress_to_fit(
+                    target_path, compressed_target, limit_bytes, cancel_event=task.cancel_event,
+                )
+                upload_target = compressed_path
+            except asyncio.CancelledError:
+                compressed_target.unlink(missing_ok=True)
+                raise
+            except Exception as exc:
+                logger.warning("Auto-compress failed; the file will be split (%s).", type(exc).__name__)
+                compressed_target.unlink(missing_ok=True)
+                compressed_path = None
+                upload_target = target_path
     total_size = (
         sum(get_entry_size(path) for path in selected_files)
         if selected_files is not None
-        else get_entry_size(target_path)
+        else get_entry_size(upload_target)
     )
-    ctx.queue.set_status(task, "processing")
-    await reporter.update(
-        ProgressSnapshot(stage="preparing upload", filename=target_path.name, total=total_size),
-        force=True,
-    )
+    try:
+        ctx.queue.set_status(task, "processing")
+        await reporter.update(
+            ProgressSnapshot(stage="preparing upload", filename=upload_target.name, total=total_size),
+            force=True,
+        )
 
-    upload_paths, originals_split = await prepare_upload_paths(
-        target_path,
-        upload_limit_mb=ctx.config.upload_limit_mb,
-        temp_dir=task.temp_dir,
-        cancel_event=task.cancel_event,
-        selected_files=selected_files,
-    )
-    if selected_files is None and not preserve_source:
-        ctx.queue.track_partial_paths(task, upload_paths)
+        upload_paths, originals_split = await prepare_upload_paths(
+            upload_target,
+            upload_limit_mb=ctx.config.upload_limit_mb,
+            temp_dir=task.temp_dir,
+            cancel_event=task.cancel_event,
+            selected_files=selected_files,
+        )
+        if selected_files is None and not preserve_source:
+            tracked = [path for path in upload_paths if path != compressed_path]
+            if tracked:
+                ctx.queue.track_partial_paths(task, tracked)
 
-    ctx.queue.set_status(task, "upload")
-    auto_delete = ctx.config.auto_delete and not preserve_source
-    uploaded = await upload_files(
-        ctx.client,
-        event.chat_id,
-        upload_paths,
-        reply_to=getattr(event, "id", None),
-        reporter=reporter,
-        auto_delete=auto_delete,
-        cancel_event=task.cancel_event,
-    )
+        ctx.queue.set_status(task, "upload")
+        auto_delete = ctx.config.auto_delete and not preserve_source
+        uploaded = await upload_files(
+            ctx.client,
+            event.chat_id,
+            upload_paths,
+            reply_to=getattr(event, "id", None),
+            reporter=reporter,
+            auto_delete=auto_delete,
+            cancel_event=task.cancel_event,
+        )
 
-    if auto_delete:
-        for orig in originals_split:
-            orig.unlink(missing_ok=True)
-        if target_path.is_dir():
-            shutil.rmtree(target_path, ignore_errors=True)
-        elif target_path.is_file():
-            target_path.unlink(missing_ok=True)
+        if auto_delete:
+            for orig in originals_split:
+                orig.unlink(missing_ok=True)
+            if target_path.is_dir():
+                shutil.rmtree(target_path, ignore_errors=True)
+            elif target_path.is_file():
+                target_path.unlink(missing_ok=True)
 
-    return uploaded, total_size
+        return uploaded, total_size
+    finally:
+        if compressed_path is not None:
+            compressed_path.unlink(missing_ok=True)
 
 
 async def deliver_upload(
@@ -603,6 +629,8 @@ async def handle_yt(
 
     async def fetch(task: TaskRecord, reporter: ProgressReporter, _fresh: bool) -> DownloadOutput:
         assert task.temp_dir is not None
+        from .maintenance import get_speed_limit
+
         download_dir = create_task_download_dir(ctx, task, kind) if delegated else ctx.config.download_dir
         out_path = await download_media(
             url,
@@ -616,6 +644,7 @@ async def handle_yt(
             reporter=reporter,
             cancel_event=task.cancel_event,
             register_cancel_hook=task.cancel_hooks.append,
+            rate_limit=get_speed_limit(ctx.config.db_path),
         )
         if delegated:
             return resolve_task_output(out_path, download_dir)
@@ -626,6 +655,88 @@ async def handle_yt(
         event, ctx, DownloadRequest(kind, url, download_format, retry_cmd, batch_label=batch_label),
         fetch, partial(deliver_upload, ctx), mode=mode, menu=menu,
     )
+
+
+async def handle_ytplay(event: Any, args: str, ctx: AppContext) -> int | None:
+    """Queue up to MAX_PLAYLIST_ITEMS videos from a YouTube playlist."""
+    prefix = ctx.config.cmd_prefix
+    usage = (
+        f"Use `{prefix}ytplay <url> [start-end] [resolution]` "
+        f"(up to {MAX_PLAYLIST_ITEMS} items, for example `1-5 480`)."
+    )
+    tokens = args.split()
+    if not tokens:
+        await safe_edit(event, usage)
+        return None
+    url = tokens[0]
+    if not (_is_http_url(url) and is_youtube_url(url)):
+        await safe_edit(event, "Use a YouTube playlist URL.")
+        return None
+    start: int | None = None
+    end: int | None = None
+    max_res = DEFAULT_MAX_RESOLUTION
+    for token in tokens[1:]:
+        range_match = re.fullmatch(r"(\d+)-(\d+)", token)
+        if range_match is not None:
+            start, end = int(range_match.group(1)), int(range_match.group(2))
+            if start < 1 or end < start:
+                await safe_edit(event, "Use a range like `1-5` where the end is after the start.")
+                return None
+            if end - start + 1 > MAX_PLAYLIST_ITEMS:
+                await safe_edit(event, f"Playlist downloads are limited to {MAX_PLAYLIST_ITEMS} items at a time.")
+                return None
+            continue
+        try:
+            max_res = parse_resolution(token)
+        except YtdlError as exc:
+            await safe_edit(event, str(exc))
+            return None
+    if ctx.queue is None:
+        await safe_edit(event, "The task queue is unavailable.")
+        return None
+    await safe_edit(event, "Reading the playlist...")
+    try:
+        items = await list_playlist_items(
+            url, start=start or 1, end=end,
+            cookies_file=ctx.config.active_ytdlp_cookies_file,
+        )
+    except (OSError, YtdlError) as exc:
+        await safe_edit(event, f"Could not read the playlist ({str(exc)[:200]}).")
+        return None
+    if not items:
+        await safe_edit(event, "No videos were found in that playlist range.")
+        return None
+    items = items[:MAX_PLAYLIST_ITEMS]
+    await safe_edit(event, f"Playlist: `{len(items)}` item(s). Queueing...")
+    queued = 0
+    results: list[str] = []
+    for index, item in enumerate(items, start=1):
+        title = display_name(str(item.get("title") or "Untitled"))
+        try:
+            progress = await event.reply(f"Playlist {index}/{len(items)}: {title}")
+        except Exception:
+            logger.exception("Could not send a playlist progress message.")
+            results.append(f"• {index}. Could not create a progress message.")
+            continue
+        try:
+            task = await handle_yt(
+                progress, f"{item['url']} {max_res}", ctx, audio_only=False,
+                batch_label=f"{index}/{len(items)}",
+            )
+        except Exception:
+            logger.exception("Could not queue playlist item %d.", index)
+            await safe_edit(progress, f"Could not queue playlist item {index}.")
+            task = None
+        if task is None:
+            results.append(f"• {index}. {title} — see its progress message.")
+        else:
+            queued += 1
+            results.append(f"• {index}. `{task.id}` — {title}")
+    summary = f"**Playlist** · {queued}/{len(items)} queued\n" + "\n".join(results[:MAX_PLAYLIST_ITEMS])
+    if len(summary) > 4000:
+        summary = summary[:3997] + "…"
+    await safe_edit(event, summary)
+    return queued
 
 
 async def get_torrent_reply(event: Any) -> tuple[Any, str] | None:
@@ -1407,6 +1518,8 @@ async def handle_link(
             create_task_download_dir(ctx, task, "download") if use_task_folder else ctx.config.download_dir
         )
         if source.media:
+            from .maintenance import get_speed_limit
+
             try:
                 out_path = await download_media(
                     source.url,
@@ -1420,6 +1533,7 @@ async def handle_link(
                     cancel_event=task.cancel_event,
                     register_cancel_hook=task.cancel_hooks.append,
                     referer=source.referer,
+                    rate_limit=get_speed_limit(ctx.config.db_path),
                     **({"headers": extra_headers} if extra_headers else {}),
                 )
             except (OSError, YtdlError) as exc:
@@ -1793,12 +1907,22 @@ async def resume_interrupted_tasks(ctx: AppContext) -> int:
 
 async def dispatch_message(event: Any, ctx: AppContext) -> bool:
     """Handle commands from the owner and users with the required grant."""
+    from .automation import handle_antidelete_cache, handle_automation_message
     from .pm_permit import handle_pm_message
 
+    try:
+        await handle_antidelete_cache(event, ctx)
+    except Exception:
+        logger.exception("Could not cache a message for anti-delete.")
     if await handle_pm_message(event, ctx):
         return False
     parsed = parse_command(getattr(event, "raw_text", None), ctx.config.cmd_prefix)
     if parsed is None:
+        try:
+            if await handle_automation_message(event, ctx):
+                return False
+        except Exception:
+            logger.exception("Could not process automation rules.")
         from .moderation import handle_moderation
 
         if await handle_moderation(event, ctx):
@@ -1874,11 +1998,38 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
     if owner and cmd in {
         "afk", "setwelcome", "setgoodbye", "welcome", "goodbye", "antispam", "antilink",
         "antiforward", "antichannel", "antiflood", "save", "get", "notes", "clear",
-        "remind", "autodelete",
+        "remind", "every", "todo", "autodelete",
     }:
         from .extras import handle_extra_command
 
         await handle_extra_command(event, cmd, args, ctx)
+        return True
+    if owner and cmd in {"autoforward", "antidelete", "autodl"}:
+        from .automation import handle_automation_command
+
+        await handle_automation_command(event, cmd, args, ctx)
+        return True
+    if owner and cmd in {"find", "export"}:
+        from .search import handle_search_command
+
+        await handle_search_command(event, cmd, args, ctx)
+        return True
+    if owner and cmd in {
+        "storage", "clean", "autobackup", "autocompress", "speedlimit", "nightonly", "health",
+    }:
+        from .maintenance import handle_maintenance_command
+
+        await handle_maintenance_command(event, cmd, args, ctx)
+        return True
+    if owner and cmd == "captcha":
+        from .captcha import handle_captcha_command
+
+        await handle_captcha_command(event, args, ctx)
+        return True
+    if owner and cmd == "rss":
+        from .rss import handle_rss_command
+
+        await handle_rss_command(event, args, ctx)
         return True
     if owner and cmd in {
         "id", "whois", "adminlist", "promote", "demote", "pin", "unpin", "lock", "unlock",
@@ -1962,6 +2113,9 @@ async def dispatch_message(event: Any, ctx: AppContext) -> bool:
         return True
     if cmd == "restart":
         await handle_restart(event, ctx)
+        return True
+    if cmd == "ytplay":
+        await handle_ytplay(event, args, ctx)
         return True
     if cmd == "yt":
         await handle_yt(event, args, ctx, audio_only=False)

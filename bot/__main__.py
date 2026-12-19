@@ -38,7 +38,7 @@ async def run_bot() -> int:
     logger = setup_logging(
         config.data_dir,
         level=config.log_level,
-        secrets_to_redact=[config.api_hash, aria2_secret, config.magnet_menu_bot_token],
+        secrets_to_redact=[config.api_hash, aria2_secret, config.magnet_menu_bot_token, config.backup_passphrase],
     )
 
     config.data_dir.mkdir(parents=True, exist_ok=True)
@@ -151,6 +151,21 @@ async def run_bot() -> int:
             await handle_chat_action(event, ctx)
         except Exception:
             logger.exception("Unexpected error while processing a chat action.")
+        try:
+            from .captcha import handle_captcha_join
+
+            await handle_captcha_join(event, ctx)
+        except Exception:
+            logger.exception("Unexpected error while processing a captcha join.")
+
+    @client.on(events.MessageDeleted())
+    async def _on_message_deleted(event: events.MessageDeleted.Event) -> None:
+        try:
+            from .automation import handle_message_deleted
+
+            await handle_message_deleted(event, ctx)
+        except Exception:
+            logger.exception("Unexpected error while processing deleted messages.")
 
     loop = asyncio.get_running_loop()
     for sig_name in ("SIGINT", "SIGTERM"):
@@ -168,6 +183,11 @@ async def run_bot() -> int:
         resumed = await resume_interrupted_tasks(ctx)
         if resumed:
             logger.info("Queued %d interrupted tasks again after the restart.", resumed)
+        from .background import start_background_tasks
+
+        restored_reminders = await start_background_tasks(ctx)
+        if restored_reminders:
+            logger.info("Restored %d saved reminders.", restored_reminders)
         await log_activity(
             ctx,
             action="Bot dimulai",
@@ -213,6 +233,11 @@ async def run_bot() -> int:
             deletion.cancel()
         if pending_deletions:
             await asyncio.gather(*pending_deletions, return_exceptions=True)
+        background = tuple(ctx.background_tasks) + tuple(ctx.automation_tasks)
+        for task in background:
+            task.cancel()
+        if background:
+            await asyncio.gather(*background, return_exceptions=True)
         extra_tasks = (*ctx.autodelete_tasks, *ctx.reminders.values())
         for task in extra_tasks:
             task.cancel()

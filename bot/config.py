@@ -127,6 +127,7 @@ class Config:
     magnet_menu_bot_token: str = ""
     menu_media: str = ""
     auto_delete_links: bool = True
+    backup_passphrase: str = ""
 
     @property
     def managed_youtube_cookies_file(self) -> Path:
@@ -252,6 +253,7 @@ class Config:
             magnet_menu_bot_token=(env.get("MAGNET_MENU_BOT_TOKEN") or "").strip(),
             menu_media=(env.get("MENU_MEDIA") or "").strip(),
             auto_delete_links=_parse_bool(env.get("AUTO_DELETE_LINKS"), True, "AUTO_DELETE_LINKS"),
+            backup_passphrase=(env.get("BACKUP_PASSPHRASE") or "").strip(),
         )
 
 
