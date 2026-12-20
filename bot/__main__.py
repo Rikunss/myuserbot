@@ -37,7 +37,10 @@ async def run_bot() -> int:
     logger = setup_logging(
         config.data_dir,
         level=config.log_level,
-        secrets_to_redact=[config.api_hash, aria2_secret, config.magnet_menu_bot_token, config.backup_passphrase],
+        secrets_to_redact=[
+            config.api_hash, aria2_secret, config.magnet_menu_bot_token,
+            config.backup_passphrase, config.telegram_proxy,
+        ],
     )
 
     config.data_dir.mkdir(parents=True, exist_ok=True)
@@ -96,6 +99,7 @@ async def run_bot() -> int:
         config.api_hash,
         connection_retries=-1,
         retry_delay=5,
+        proxy=config.telegram_proxy_config,
     )
 
     logger.info("Starting the userbot...")

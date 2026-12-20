@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Mapping
+from urllib.parse import unquote, urlsplit
 
 try:
     from dotenv import load_dotenv
@@ -86,6 +87,33 @@ def _parse_float(
     return val
 
 
+def parse_telegram_proxy(raw: str | None, name: str = "TELEGRAM_PROXY") -> dict | None:
+    """Parse a SOCKS5 or HTTP proxy URL into a Telethon proxy dictionary."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError as exc:
+        raise ConfigError(f"{name} is not a valid proxy URL.") from exc
+    scheme = parts.scheme.lower()
+    proxy_type = {"socks5": "socks5", "socks5h": "socks5", "http": "http", "https": "http"}.get(scheme)
+    if proxy_type is None:
+        raise ConfigError(f"{name} must use socks5, socks5h, http, or https.")
+    host = parts.hostname
+    if not host or port is None:
+        raise ConfigError(f"{name} must include a host and a port, for example socks5://127.0.0.1:1080.")
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"{name} port must be between 1 and 65535.")
+    proxy: dict[str, object] = {"proxy_type": proxy_type, "addr": host, "port": port, "rdns": True}
+    if parts.username is not None:
+        proxy["username"] = unquote(parts.username)
+    if parts.password is not None:
+        proxy["password"] = unquote(parts.password)
+    return proxy
+
+
 def _parse_env_file_fallback(env_path: Path) -> None:
     """Parse a basic .env file when python-dotenv is unavailable."""
     if not env_path.is_file():
@@ -128,6 +156,12 @@ class Config:
     menu_media: str = ""
     auto_delete_links: bool = True
     backup_passphrase: str = ""
+    telegram_proxy: str = ""
+
+    @property
+    def telegram_proxy_config(self) -> dict | None:
+        """Telethon proxy settings from TELEGRAM_PROXY, or None when unset."""
+        return parse_telegram_proxy(self.telegram_proxy)
 
     @property
     def managed_youtube_cookies_file(self) -> Path:
@@ -229,6 +263,8 @@ class Config:
         history_keep_days = _parse_int(
             env.get("HISTORY_KEEP_DAYS"), 30, "HISTORY_KEEP_DAYS", min_value=0
         )
+        telegram_proxy = (env.get("TELEGRAM_PROXY") or "").strip()
+        parse_telegram_proxy(telegram_proxy)
 
         return cls(
             api_id=api_id,
@@ -254,6 +290,7 @@ class Config:
             menu_media=(env.get("MENU_MEDIA") or "").strip(),
             auto_delete_links=_parse_bool(env.get("AUTO_DELETE_LINKS"), True, "AUTO_DELETE_LINKS"),
             backup_passphrase=(env.get("BACKUP_PASSPHRASE") or "").strip(),
+            telegram_proxy=telegram_proxy,
         )
 
 

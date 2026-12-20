@@ -291,7 +291,8 @@ async def handle_pm_message(event: Any, ctx: Any) -> bool:
         warned = {}
         ctx.pm_warned = warned
     now = time.monotonic()
-    if now - warned.get(sender_id, 0.0) < WARN_COOLDOWN:
+    last_warned = warned.get(sender_id)
+    if last_warned is not None and now - last_warned < WARN_COOLDOWN:
         return True
     warned[sender_id] = now
 

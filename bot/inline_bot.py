@@ -58,6 +58,7 @@ async def start_inline_bot(ctx: AppContext) -> None:
         bot = TelegramClient(
             str(ctx.config.data_dir / f"magnet-menu-{bot_id}"),
             ctx.config.api_id, ctx.config.api_hash, connection_retries=1,
+            proxy=ctx.config.telegram_proxy_config,
         )
         await asyncio.wait_for(bot.start(bot_token=token), timeout=15)
         account = await asyncio.wait_for(bot.get_me(), timeout=5)

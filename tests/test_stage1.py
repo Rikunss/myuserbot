@@ -69,6 +69,31 @@ class Stage1Tests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(with_cookies.ytdlp_cookies_file, Path.home() / ".userbot" / "youtube-cookies.txt")
 
+    def test_telegram_proxy_config(self) -> None:
+        direct = Config.load(environ={"API_ID": "123", "API_HASH": "hash"})
+        self.assertEqual(direct.telegram_proxy, "")
+        self.assertIsNone(direct.telegram_proxy_config)
+
+        socks = Config.load(environ={
+            "API_ID": "123", "API_HASH": "hash",
+            "TELEGRAM_PROXY": " socks5://user:p%40ss@127.0.0.1:1080 ",
+        })
+        self.assertEqual(socks.telegram_proxy_config, {
+            "proxy_type": "socks5", "addr": "127.0.0.1", "port": 1080,
+            "rdns": True, "username": "user", "password": "p@ss",
+        })
+
+        http = Config.load(environ={
+            "API_ID": "123", "API_HASH": "hash", "TELEGRAM_PROXY": "http://proxy.local:8080",
+        })
+        self.assertEqual(http.telegram_proxy_config, {
+            "proxy_type": "http", "addr": "proxy.local", "port": 8080, "rdns": True,
+        })
+
+        for bad in ("ftp://127.0.0.1:21", "socks5://127.0.0.1", "socks5://:1080", "http://host:99999"):
+            with self.assertRaises(ConfigError):
+                Config.load(environ={"API_ID": "123", "API_HASH": "hash", "TELEGRAM_PROXY": bad})
+
     def test_active_ytdlp_cookies_file_prefers_saved_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
