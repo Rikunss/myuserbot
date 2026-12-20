@@ -27,6 +27,7 @@ from bot.ytdl import (
     YtdlError,
     available_video_heights,
     build_video_format_selector,
+    build_ytdlp_network_args,
     download_media,
     inspect_metadata,
     is_explicit_playlist_url,
@@ -272,6 +273,17 @@ class Stage2Tests(unittest.IsolatedAsyncioTestCase):
             jar = MozillaCookieJar(str(cfg.active_ytdlp_cookies_file))
             jar.load(ignore_discard=True, ignore_expires=True)
             self.assertEqual({cookie.name: cookie.value for cookie in jar}, {"NAME": "fixture-document"})
+
+    def test_ytdlp_network_args_enable_js_solver_and_proxy(self) -> None:
+        self.assertEqual(build_ytdlp_network_args(), ["--remote-components", "ejs:github"])
+        self.assertEqual(
+            build_ytdlp_network_args("socks5://127.0.0.1:40000"),
+            ["--remote-components", "ejs:github", "--proxy", "socks5h://127.0.0.1:40000"],
+        )
+        self.assertEqual(
+            build_ytdlp_network_args("http://user:pass@proxy.local:8080"),
+            ["--remote-components", "ejs:github", "--proxy", "http://user:pass@proxy.local:8080"],
+        )
 
     async def test_download_media_keeps_progress_enabled(self) -> None:
         """yt-dlp must still report progress when `--print` enables quiet mode."""

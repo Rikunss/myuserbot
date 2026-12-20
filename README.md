@@ -37,7 +37,7 @@ py -3.12 -m venv .venv
 
 If `.env` does not exist, copy `.env.example` to `.env`. Set `API_ID`, `API_HASH`, and a writable `DOWNLOAD_DIR`. On Linux and Windows, `DOWNLOAD_DIR=./downloads` saves files inside the project folder. Leave `OWNER_ID` blank to use the signed-in account. [Telegram API credentials](https://my.telegram.org) · [Example settings](.env.example)
 
-If your network blocks Telegram, set `TELEGRAM_PROXY` in `.env` to a SOCKS5 or HTTP proxy URL, for example `socks5://user:pass@127.0.0.1:1080` or `http://127.0.0.1:8080`. Leave it blank to connect directly. Both the userbot and the companion bot use this proxy. Proxies need the `python-socks` package from `requirements.txt`: run `.venv/bin/python -m pip install -r requirements.txt` after updating.
+If your network blocks Telegram, set `TELEGRAM_PROXY` in `.env` to a SOCKS5 or HTTP proxy URL, for example `socks5://user:pass@127.0.0.1:1080` or `http://127.0.0.1:8080`. Leave it blank to connect directly. The userbot, the companion bot, and yt-dlp downloads use this proxy. Proxies need the `python-socks` package from `requirements.txt`: run `.venv/bin/python -m pip install -r requirements.txt` after updating.
 
 | Platform | Start command |
 | --- | --- |

@@ -650,6 +650,7 @@ async def handle_yt(
             cancel_event=task.cancel_event,
             register_cancel_hook=task.cancel_hooks.append,
             rate_limit=get_speed_limit(ctx.config.db_path),
+            **({"proxy": ctx.config.telegram_proxy} if ctx.config.telegram_proxy and not delegated else {}),
         )
         if delegated:
             return resolve_task_output(out_path, download_dir)
@@ -704,6 +705,7 @@ async def handle_ytplay(event: Any, args: str, ctx: AppContext) -> int | None:
         items = await list_playlist_items(
             url, start=start or 1, end=end,
             cookies_file=ctx.config.active_ytdlp_cookies_file,
+            **({"proxy": ctx.config.telegram_proxy} if ctx.config.telegram_proxy else {}),
         )
     except (OSError, YtdlError) as exc:
         await safe_edit(event, f"Could not read the playlist ({str(exc)[:200]}).")
@@ -1098,7 +1100,11 @@ async def handle_info(event: Any, args: str, ctx: AppContext) -> None:
     delegated = delegated_task_scope(event) is not None
     await safe_edit(event, "Checking media metadata...")
     try:
-        metadata = await inspect_metadata(url, cookies_file=None if delegated else ctx.config.active_ytdlp_cookies_file)
+        metadata = await inspect_metadata(
+            url,
+            cookies_file=None if delegated else ctx.config.active_ytdlp_cookies_file,
+            **({"proxy": ctx.config.telegram_proxy} if ctx.config.telegram_proxy and not delegated else {}),
+        )
     except (OSError, YtdlError) as exc:
         await safe_edit(event, f"Could not load the preview ({exc}).")
         return
@@ -1551,6 +1557,7 @@ async def handle_link(
                     referer=source.referer,
                     rate_limit=get_speed_limit(ctx.config.db_path),
                     **({"headers": extra_headers} if extra_headers else {}),
+                    **({"proxy": ctx.config.telegram_proxy} if ctx.config.telegram_proxy else {}),
                 )
             except (OSError, YtdlError) as exc:
                 if use_ytdlp:

@@ -278,7 +278,10 @@ async def open_download_menu(origin: Any, ctx: AppContext, cmd: str, args: str) 
 
 async def _lookup_inline_media(ctx: AppContext, url: str) -> dict:
     await asyncio.sleep(0.35)
-    return await inspect_metadata(url, timeout=10, cookies_file=ctx.config.active_ytdlp_cookies_file)
+    return await inspect_metadata(
+        url, timeout=10, cookies_file=ctx.config.active_ytdlp_cookies_file,
+        **({"proxy": ctx.config.telegram_proxy} if ctx.config.telegram_proxy else {}),
+    )
 
 
 async def handle_info_query(event: Any, ctx: AppContext, url: str) -> None:

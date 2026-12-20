@@ -35,6 +35,17 @@ def build_ytdlp_base_cmd() -> list[str]:
     return [sys.executable, "-m", "yt_dlp"]
 
 
+def build_ytdlp_network_args(proxy: str | None = None) -> list[str]:
+    """Return yt-dlp flags for YouTube JS challenges and an optional proxy."""
+    args = ["--remote-components", "ejs:github"]
+    text = (proxy or "").strip()
+    if text:
+        if text.lower().startswith("socks5://"):
+            text = "socks5h://" + text[len("socks5://"):]
+        args.extend(["--proxy", text])
+    return args
+
+
 def is_youtube_url(url: str) -> bool:
     """Identify YouTube domains before passing account cookies."""
     try:
@@ -129,11 +140,12 @@ def build_video_format_selector(max_height: int) -> str:
 
 
 async def inspect_metadata(
-    url: str, timeout: float = 30.0, *, cookies_file: Path | None = None
+    url: str, timeout: float = 30.0, *, cookies_file: Path | None = None,
+    proxy: str | None = None,
 ) -> dict:
     """Read metadata for one item with yt-dlp without downloading the file."""
     with _youtube_cookie_args(url, cookies_file) as cookie_args:
-        return await _inspect_metadata(url, timeout, cookie_args)
+        return await _inspect_metadata(url, timeout, cookie_args, proxy=proxy)
 
 
 def _header_args(headers: dict[str, str] | None) -> list[str]:
@@ -151,11 +163,13 @@ async def _inspect_metadata(
     *,
     referer: str | None = None,
     headers: dict[str, str] | None = None,
+    proxy: str | None = None,
 ) -> dict:
     base = build_ytdlp_base_cmd()
     cmd = [
         *base,
         *cookie_args,
+        *build_ytdlp_network_args(proxy),
         *(["--referer", referer] if referer else []),
         *_header_args(headers),
         "--flat-playlist",
@@ -320,6 +334,7 @@ async def list_playlist_items(
     limit: int = MAX_PLAYLIST_ITEMS,
     cookies_file: Path | None = None,
     timeout: float = 30.0,
+    proxy: str | None = None,
 ) -> list[dict]:
     """List videos in a YouTube playlist for a bounded item range."""
     if not is_youtube_url(url):
@@ -338,7 +353,7 @@ async def list_playlist_items(
         raise YtdlError(f"Playlist downloads are limited to {max_items} items at a time.")
     with _youtube_cookie_args(url, cookies_file) as cookie_args:
         cmd = [
-            *build_ytdlp_base_cmd(), *cookie_args,
+            *build_ytdlp_base_cmd(), *cookie_args, *build_ytdlp_network_args(proxy),
             "--flat-playlist", "--dump-single-json", "--simulate", "--no-warnings",
             "--playlist-start", str(start), "--playlist-end", str(end), "--", url,
         ]
@@ -405,6 +420,7 @@ async def download_media(
     referer: str | None = None,
     headers: dict[str, str] | None = None,
     rate_limit: str | None = None,
+    proxy: str | None = None,
 ) -> Path:
     """Download video or audio with yt-dlp, with progress reporting and cancellation."""
     if is_explicit_playlist_url(url):
@@ -451,7 +467,7 @@ async def download_media(
 
     with _youtube_cookie_args(url, cookies_file, temp_root=temp_dir) as cookie_args:
         meta = await _inspect_metadata(
-            url, 30.0, cookie_args, register_cancel_hook, referer=referer, headers=headers,
+            url, 30.0, cookie_args, register_cancel_hook, referer=referer, headers=headers, proxy=proxy,
         )
         title_hint = str(meta.get("title") or "media")
 
@@ -459,7 +475,8 @@ async def download_media(
         temp_dir.mkdir(parents=True, exist_ok=True)
 
         proc = await asyncio.create_subprocess_exec(
-            *build_ytdlp_base_cmd(), *cookie_args, *(["--referer", referer] if referer else []),
+            *build_ytdlp_base_cmd(), *cookie_args, *build_ytdlp_network_args(proxy),
+            *(["--referer", referer] if referer else []),
             *_header_args(headers), *options, "--", url,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
